@@ -4,15 +4,17 @@ import FormModal from '../../components/admin/FormModal';
 import DataLoadingState from '../../components/DataLoadingState';
 import { useAuth } from '../../context/AuthContext';
 import { useFeedback } from '../../context/FeedbackContext';
-import { PERMISOS, tienePermiso } from '../../../shared/perfilesAcceso';
+import { puedeAutorizarRequisicion, puedeSolicitarRequisicion } from '../../../shared/perfilesAcceso';
 import {
   autorizarRequisicionPersonal,
   cargarCatalogosRequisicion,
   crearRequisicionPersonal,
+  descargarRespaldoRequisicion,
   listarRequisicionesPersonal,
   rechazarRequisicionPersonal,
 } from '../../services/requisicionesPersonalService';
 import { crearRequisicionPersonalPDF } from '../../services/pdfRequisicionPersonalService';
+import { MAX_RESPALDO_BYTES } from '../../../shared/operacionEventuales';
 import './requisicionesPersonal.css';
 
 const EMPTY_HEADER = {
@@ -127,7 +129,7 @@ function partidasDe(item = {}) {
 }
 
 function resumenRequisicion(item) {
-  const partidas = partidasDe(item);
+  const partidas = Array.isArray(item.partidasAutorizadas) && item.partidasAutorizadas.length ? item.partidasAutorizadas : partidasDe(item);
   const turnosPersona = partidas.reduce((sum, row) => sum + Number(row.cantidadPersonas || 0) * fechasPartida(row).length, 0);
   const dates = partidas.flatMap((row) => fechasPartida(row)).filter(Boolean).sort();
   return {
@@ -138,11 +140,20 @@ function resumenRequisicion(item) {
   };
 }
 
+function base64Archivo(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1]);
+    reader.onerror = () => reject(new Error('No fue posible leer la papeleta.'));
+    reader.readAsDataURL(file);
+  });
+}
+
 export default function RequisicionesPersonalPanel() {
   const { profile } = useAuth();
   const feedback = useFeedback();
-  const puedeAutorizar = profile?.rol === 'administrador' || tienePermiso(profile, PERMISOS.AUTORIZAR_REQUISICIONES_PERSONAL) || (profile?.rol === 'rh' && tienePermiso(profile, PERMISOS.PLANEACION_PERSONAL));
-  const puedeSolicitar = profile?.rol === 'administrador' || tienePermiso(profile, PERMISOS.SOLICITAR_PERSONAL) || puedeAutorizar;
+  const puedeAutorizar = puedeAutorizarRequisicion(profile);
+  const puedeSolicitar = puedeSolicitarRequisicion(profile);
   const [catalogos, setCatalogos] = useState({ propiedades: [], puestos: [], horarios: [] });
   const [solicitudes, setSolicitudes] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -157,6 +168,17 @@ export default function RequisicionesPersonalPanel() {
   const [editingIndex, setEditingIndex] = useState(-1);
   const [rejecting, setRejecting] = useState(null);
   const [motivoRechazo, setMotivoRechazo] = useState('');
+  const [authorizing, setAuthorizing] = useState(null);
+  const [approvedCounts, setApprovedCounts] = useState([]);
+  const [adjustmentReason, setAdjustmentReason] = useState('');
+  const [signedFile, setSignedFile] = useState(null);
+  const [checkedSupport, setCheckedSupport] = useState(false);
+  const [reviewDetails, setReviewDetails] = useState(null);
+  const originalRows = authorizing ? partidasDe(authorizing) : [];
+  const countsValid = originalRows.length > 0 && originalRows.length === approvedCounts.length && originalRows.every((row, i) => approvedCounts[i] !== '' && Number.isInteger(Number(approvedCounts[i])) && Number(approvedCounts[i]) >= 0 && Number(approvedCounts[i]) <= Number(row.cantidadPersonas)) && approvedCounts.some((value) => Number(value) > 0);
+  const reduced = originalRows.some((row, i) => Number(approvedCounts[i]) !== Number(row.cantidadPersonas));
+  const approvedRows = countsValid ? originalRows.map((row, i) => ({ ...row, cantidadPersonas: Number(approvedCounts[i]), cantidadSolicitada: Number(row.cantidadPersonas) })).filter((row) => row.cantidadPersonas > 0) : [];
+
 
   async function load() {
     setLoading(true);
@@ -309,23 +331,62 @@ export default function RequisicionesPersonalPanel() {
     }
   }
 
-  async function authorize(item) {
-    const summary = resumenRequisicion(item);
-    const ok = await feedback.confirm({
-      title: 'Autorizar requisición',
-      message: `Se enviarán ${summary.partidas.length} necesidad${summary.partidas.length === 1 ? '' : 'es'} a Planeación (${summary.turnosPersona} turnos-persona) del ${fechaTexto(summary.desde)} al ${fechaTexto(summary.hasta)}.`,
-      confirmText: 'Autorizar y pasar a Planeación',
-      cancelText: 'Cancelar',
-    });
-    if (!ok) return;
+  function authorize(item) {
+    setAuthorizing(item);
+    setApprovedCounts(partidasDe(item).map((row) => String(row.cantidadPersonas)));
+    setAdjustmentReason('');
+    setSignedFile(null);
+    setCheckedSupport(false);
+  }
+
+  function changeApprovedCount(index, value) {
+    setApprovedCounts((current) => current.map((count, i) => i === index ? value : count));
+    setCheckedSupport(false);
+  }
+
+  async function printApprovalDraft() {
+    if (!authorizing || !countsValid) return feedback.warning('Revisa las cantidades autorizadas antes de imprimir.');
+    await print({ ...authorizing, partidasAutorizadas: approvedRows });
+  }
+
+  async function submitAuthorization(event) {
+    event.preventDefault();
+    if (!authorizing || busy) return;
+    if (!countsValid) return feedback.warning('Autoriza una cantidad entera entre cero y la solicitada por renglón. Si todas son cero, rechaza la requisición.');
+    if (reduced && !adjustmentReason.trim()) return feedback.warning('Indica el motivo del ajuste de cantidades.');
+    if (!signedFile || !signedFile.size || signedFile.size > MAX_RESPALDO_BYTES || !['application/pdf','image/jpeg','image/png'].includes(signedFile.type)) return feedback.warning('Adjunta la papeleta firmada en PDF, JPG o PNG de hasta 4 MB.');
+    if (!checkedSupport) return feedback.warning('Confirma que la papeleta firmada coincide con las cantidades autorizadas.');
     setBusy(true);
     try {
-      const result = await autorizarRequisicionPersonal(item.id);
-      const detalle = result?.actualizadas ? ` Se actualizaron ${result.actualizadas} necesidades existentes.` : '';
-      feedback.success(`Requisición autorizada y enviada a Planeación.${detalle}`);
+      const ok = await feedback.confirm({ title: 'Autorizar requisición', message: 'Se conservará la solicitud original y su papeleta firmada. Únicamente las cantidades autorizadas pasarán a Planeación.', confirmText: 'Autorizar y pasar a Planeación', cancelText: 'Cancelar' });
+      if (!ok) return;
+      const result = await autorizarRequisicionPersonal(authorizing.id, approvedCounts.map(Number), adjustmentReason.trim(), { nombre: signedFile.name, contenido: await base64Archivo(signedFile) }, checkedSupport);
+      if (result?.repetido) feedback.warning('La requisición ya había sido atendida. Se conservaron los datos de la autorización original.');
+      else feedback.success('Requisición autorizada con respaldo y enviada a Planeación.');
+      setAuthorizing(null);
+      setSignedFile(null);
       await load();
     } catch (error) {
       feedback.error(error?.message || 'No fue posible autorizar la requisición.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function downloadSupport(item) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const result = await descargarRespaldoRequisicion(item.id);
+      const bytes = Uint8Array.from(atob(result.contenido), (c) => c.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes], { type: result.mime }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = result.nombre || 'papeleta_firmada';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 15000);
+    } catch (error) {
+      feedback.error(error?.message || 'No fue posible descargar la papeleta.');
     } finally {
       setBusy(false);
     }
@@ -371,7 +432,7 @@ export default function RequisicionesPersonalPanel() {
       <div className="catalog-toolbar requisition-toolbar">
         <div>
           <h2>Requisiciones de personal</h2>
-          <p className="muted">Una misma requisición puede incluir varios días, puestos y horarios. Al autorizar, todas las necesidades pasan a Planeación.</p>
+          <p className="muted">Una misma requisición puede incluir varios días, puestos y horarios. Al autorizar, las cantidades aprobadas pasan a Planeación.</p>
         </div>
         <div className="requisition-toolbar-actions">
           <button type="button" className="secondary-button" onClick={load} disabled={busy}><RefreshCw size={16} />Actualizar</button>
@@ -419,14 +480,18 @@ export default function RequisicionesPersonalPanel() {
                     <span><b>Motivo:</b> {item.motivo}</span>
                     <span><b>Detalle:</b> {summary.partidas.slice(0, 2).map((row) => `${row.cantidadPersonas} ${row.puestoNombre} ${row.horaInicio}-${row.horaFin}`).join(' · ')}{summary.partidas.length > 2 ? ` · +${summary.partidas.length - 2} más` : ''}</span>
                   </div>
+                  {item.estado === 'autorizada' && item.motivoAjuste && <p className="requisition-adjustment-note"><b>Ajuste:</b> {item.motivoAjuste}</p>}
+                  {item.estado === 'autorizada' && !item.respaldoFirma && <p className="muted requisition-legacy-support">Autorización anterior sin papeleta adjunta.</p>}
                   {item.estado === 'rechazada' && item.motivoRechazo && <p className="requisition-reject-note"><b>Motivo de rechazo:</b> {item.motivoRechazo}</p>}
                 </div>
                 <div className="requisition-actions">
-                  <button type="button" className="secondary-button" onClick={() => print(item)}><FileDown size={16} />PDF</button>
+                  <button type="button" className="secondary-button" onClick={() => print(item)} disabled={busy}><FileDown size={16} />PDF</button>
+                  {item.estado === 'autorizada' && Array.isArray(item.cantidadesAutorizadas) && <button type="button" className="secondary-button" onClick={() => setReviewDetails(item)} disabled={busy}>Ver autorización</button>}
+                  {item.estado === 'autorizada' && item.respaldoFirma && <button type="button" className="secondary-button" onClick={() => downloadSupport(item)} disabled={busy}><FileDown size={16} />Papeleta firmada</button>}
                   {puedeAutorizar && item.estado === 'pendiente_autorizacion' && (
                     <>
                       <button type="button" className="secondary-button requisition-reject" onClick={() => openReject(item)} disabled={busy}><XCircle size={16} />Rechazar</button>
-                      <button type="button" className="primary-button" onClick={() => authorize(item)} disabled={busy}><CheckCircle2 size={16} />Autorizar</button>
+                      <button type="button" className="primary-button" onClick={() => authorize(item)} disabled={busy}><CheckCircle2 size={16} />Revisar y autorizar</button>
                     </>
                   )}
                 </div>
@@ -571,6 +636,30 @@ export default function RequisicionesPersonalPanel() {
             <button type="submit" className="primary-button" disabled={busy || !partidas.length || editingIndex >= 0}>{busy ? 'Guardando...' : editingIndex >= 0 ? 'Guarda la edición primero' : 'Enviar requisición completa'}</button>
           </div>
         </form>
+      </FormModal>
+
+      <FormModal open={Boolean(authorizing)} title="Revisar y autorizar requisición" subtitle={authorizing ? `${authorizing.folio} · ${authorizing.propiedadNombre}` : ''} onClose={() => setAuthorizing(null)} busy={busy} width="860px">
+        <form className="requisition-approval-form" onSubmit={submitAuthorization}>
+          <p className="muted">Conserva la cantidad solicitada y captura la autorizada. Usa 0 si no se autoriza ese renglón. Si todas son cero, rechaza la requisición.</p>
+          <div className="requisition-lines-scroll"><table className="requisition-lines-table requisition-approval-table"><thead><tr><th>Días</th><th>Puesto</th><th>Horario</th><th>Solicitadas</th><th>Autorizadas</th></tr></thead><tbody>
+            {originalRows.map((row, i) => <tr key={i}><td title={fechasPartida(row).map(fechaTexto).join(', ')}>{resumenFechas(row)}</td><td><b>{row.puestoNombre}</b></td><td>{row.horaInicio} – {row.horaFin}</td><td>{row.cantidadPersonas}</td><td><input aria-label={`Personas autorizadas, renglón ${i + 1}`} type="number" className="text-input" min="0" max={row.cantidadPersonas} step="1" required value={approvedCounts[i] ?? ''} disabled={busy} onChange={(e) => changeApprovedCount(i, e.target.value)} /></td></tr>)}
+          </tbody></table></div>
+          {reduced && <label className="field-label">Motivo del ajuste (obligatorio)<textarea className="text-input requisition-textarea short" required maxLength={500} disabled={busy} value={adjustmentReason} onChange={(e) => { setAdjustmentReason(e.target.value); setCheckedSupport(false); }} placeholder="Ej. Gerencia autorizó únicamente una persona." /></label>}
+          <div className="requisition-approval-file">
+            <button type="button" className="secondary-button" disabled={!countsValid || busy} onClick={printApprovalDraft}><FileDown size={16} />PDF con cantidades revisadas para firma</button>
+            <label className="field-label">Papeleta firmada (obligatoria)<input type="file" className="text-input" required accept="application/pdf,image/jpeg,image/png" disabled={busy} onChange={(e) => { setSignedFile(e.target.files?.[0] || null); setCheckedSupport(false); }} /><small>PDF, JPG o PNG, hasta 4 MB.</small></label>
+            <label className="requisition-support-check"><input type="checkbox" required checked={checkedSupport} disabled={busy} onChange={(e) => setCheckedSupport(e.target.checked)} /><span>Confirmo que la papeleta está firmada y coincide con los días, puestos, horarios y cantidades autorizadas.</span></label>
+          </div>
+          <div className="admin-form-modal-actions requisition-submit-actions"><button type="button" className="secondary-button" disabled={busy} onClick={() => setAuthorizing(null)}>Cancelar</button><button type="submit" className="primary-button" disabled={busy || !countsValid || !signedFile || !checkedSupport || (reduced && !adjustmentReason.trim())}>{busy ? 'Guardando...' : 'Autorizar y pasar a Planeación'}</button></div>
+        </form>
+      </FormModal>
+
+      <FormModal open={Boolean(reviewDetails)} title="Detalle de autorización" subtitle={reviewDetails?.folio || ''} onClose={() => setReviewDetails(null)} busy={busy} width="860px">
+        {reviewDetails && <div className="requisition-approval-form"><div className="requisition-lines-scroll"><table className="requisition-lines-table requisition-approval-table"><thead><tr><th>Días</th><th>Puesto</th><th>Horario</th><th>Solicitadas</th><th>Autorizadas</th></tr></thead><tbody>{partidasDe(reviewDetails).map((row, i) => <tr key={i}><td title={fechasPartida(row).map(fechaTexto).join(', ')}>{resumenFechas(row)}</td><td>{row.puestoNombre}</td><td>{row.horaInicio} – {row.horaFin}</td><td>{row.cantidadPersonas}</td><td>{reviewDetails.cantidadesAutorizadas[i] ?? '—'}</td></tr>)}</tbody></table></div>
+        {reviewDetails.motivoAjuste && <p><b>Motivo del ajuste:</b> {reviewDetails.motivoAjuste}</p>}
+        <p><b>Autorizó:</b> {reviewDetails.autorizadoPorNombre || '—'}</p>
+        {reviewDetails.respaldoFirma && <button type="button" className="secondary-button" disabled={busy} onClick={() => downloadSupport(reviewDetails)}><FileDown size={16} />Descargar papeleta firmada</button>}
+        </div>}
       </FormModal>
 
       <FormModal open={Boolean(rejecting)} title="Rechazar requisición" subtitle={rejecting ? `${rejecting.folio} · ${resumenRequisicion(rejecting).partidas.length} necesidad(es)` : ''} onClose={() => setRejecting(null)} busy={busy} width="560px">

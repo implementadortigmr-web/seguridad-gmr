@@ -31,14 +31,27 @@ export async function listarPuestos() {
   return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 }
 
-export async function listarPersonalPorTipo(tipo, propiedadId = '') {
+export async function listarPersonalPorTipo(tipo, propiedadId = '', { catalogoCompleto = false } = {}) {
   const response = await call('asistenciaListarPersonal', {
     tipo,
     propiedadId: propiedadId || '',
+    ...(catalogoCompleto ? { catalogoCompleto: true } : {}),
   });
   return Array.isArray(response?.rows) ? response.rows : [];
 }
 
 export function guardarPersonal(data) {
   return call('asistenciaGuardarPersonal', data);
+}
+
+export function buscarEventualExistente(nombre) {
+  return call('asistenciaBuscarEventualExistente', { nombre });
+}
+
+export function vincularEventualPropiedades(data) {
+  return call('asistenciaVincularEventualPropiedades', data);
+}
+
+export function eliminarEventual(empleadoId, accion = 'eliminar') {
+  return call('asistenciaEliminarEventual', { empleadoId, accion });
 }

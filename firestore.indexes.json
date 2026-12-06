@@ -329,7 +329,46 @@
           "order": "ASCENDING"
         }
       ]
+    },
+    {
+      "collectionGroup": "ejecucionesRecorridos",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "propiedadId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "finalizadaEn",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "evidenciasPuntos",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "propiedadId",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "ejecucionId",
+          "order": "ASCENDING"
+        }
+      ]
     }
   ],
-  "fieldOverrides": []
+  "fieldOverrides": [
+    {
+      "collectionGroup": "versionesPago",
+      "fieldPath": "corte",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "pagosSemanalesEventuales",
+      "fieldPath": "historial",
+      "indexes": []
+    }
+  ]
 }

@@ -35,6 +35,8 @@ const PersonalPanel = lazy(() => import('./PersonalPanel'));
 const DispositivosPanel = lazy(() => import('./DispositivosPanel'));
 const IncidenciasRevisionPanel = lazy(() => import('./incidencias/IncidenciasRevisionPanel'));
 const ReportesPanel = lazy(() => import('./reportes/ReportesPanel'));
+const ExpedientesConfidencialesPanel = lazy(() => import('./ExpedientesConfidencialesPanel'));
+const ValidacionPagosPanel = lazy(() => import('./reportes/ValidacionPagosPanel'));
 const ReporteAsistenciaTipoPanel = lazy(() => import('./reportes/ReporteAsistenciaTipoPanel'));
 
 const GROUPS = [
@@ -61,6 +63,7 @@ const GROUPS = [
     icon: <Users size={16} />,
     items: [
       { id: 'personal', label: 'Personal', icon: <ClipboardList size={17} /> },
+      { id: 'expedientes', label: 'Expedientes confidenciales', icon: <ShieldCheck size={17} /> },
       { id: 'puestos', label: 'Puestos', icon: <BriefcaseBusiness size={17} /> },
       { id: 'horarios', label: 'Horarios', icon: <Clock3 size={17} /> },
       { id: 'requisiciones', label: 'Requisiciones de personal', icon: <ClipboardList size={17} /> },
@@ -72,6 +75,7 @@ const GROUPS = [
     icon: <FileClock size={16} />,
     items: [
       { id: 'reporte_eventuales', label: 'Eventuales y pagos', icon: <FileClock size={17} /> },
+      { id: 'validacion_pagos', label: 'Validación de pagos', icon: <ClipboardList size={17} /> },
       { id: 'reporte_practicantes', label: 'Practicantes', icon: <GraduationCap size={17} /> },
       { id: 'reporte_mexico', label: 'Asistencia México', icon: <Users size={17} /> },
     ],
@@ -83,6 +87,7 @@ export default function AdminDashboard() {
   const [tabActiva, setTabActiva] = useState('reporte_recorridos');
   const [menuOpen, setMenuOpen] = useState(false);
   const [message, setMessage] = useState('');
+  const [expedienteInicial, setExpedienteInicial] = useState(null);
 
   const necesitaPropiedades = [
     'propiedades',
@@ -116,18 +121,10 @@ export default function AdminDashboard() {
   );
   const plantillas = plantillasState.items;
 
-  const dispositivosState = useFirestoreCollectionState(
-    'dispositivos',
-    'nombre',
-    tabActiva === 'dispositivos'
-  );
-  const dispositivos = dispositivosState.items;
-
   const activeDataLoading =
     (necesitaPropiedades && propiedadesState.loading) ||
     (tabActiva === 'accesos' && usuariosState.loading) ||
-    (tabActiva === 'recorridos' && plantillasState.loading) ||
-    (tabActiva === 'dispositivos' && dispositivosState.loading);
+    (tabActiva === 'recorridos' && plantillasState.loading);
 
   const allTabs = useMemo(() => GROUPS.flatMap((group) => group.items), []);
   const current = allTabs.find((item) => item.id === tabActiva);
@@ -136,6 +133,7 @@ export default function AdminDashboard() {
   );
 
   function changeTab(id) {
+    setExpedienteInicial(null);
     setTabActiva(id);
     setMenuOpen(false);
     setMessage('');
@@ -183,22 +181,21 @@ export default function AdminDashboard() {
           />
         );
 
+      case 'expedientes':
+        return <ExpedientesConfidencialesPanel initialTarget={expedienteInicial} />;
+
       case 'personal':
         return (
           <PersonalPanel
             propiedades={propiedades}
             setMessage={setMessage}
+            onAbrirExpediente={target=>{setExpedienteInicial(target);setTabActiva('expedientes');setMessage('');}}
           />
         );
 
       case 'dispositivos':
         return (
-          <DispositivosPanel
-            userId={profile.id}
-            dispositivos={dispositivos}
-            propiedades={propiedades}
-            setMessage={setMessage}
-          />
+          <DispositivosPanel userId={profile.id} propiedades={propiedades} />
         );
 
       case 'reporte_incidencias':
@@ -208,6 +205,9 @@ export default function AdminDashboard() {
             propiedades={propiedades}
           />
         );
+
+      case 'validacion_pagos':
+        return <ValidacionPagosPanel />;
 
       case 'reporte_eventuales':
         return <ReporteAsistenciaTipoPanel tipoPersonal="eventual" />;

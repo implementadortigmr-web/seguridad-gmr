@@ -391,7 +391,13 @@ export default function ReportesPanel({
     setEvidenceError("");
     setSelectedEvidenceRemote([]);
 
-    consultarEvidenciasRecorrido(selectedExecution.id)
+    const scope = propiedadesPermitidasSafe;
+    const propId = obtenerIdPropiedad(selectedExecution);
+    const scoped = Array.isArray(scope) && !scope.includes('*');
+    const consulta = scoped
+      ? (scope.includes(propId) ? consultarEvidenciasRecorrido(selectedExecution.id, propId) : Promise.resolve([]))
+      : consultarEvidenciasRecorrido(selectedExecution.id);
+    consulta
       .then((rows) => {
         if (alive) setSelectedEvidenceRemote(rows);
       })
@@ -408,7 +414,7 @@ export default function ReportesPanel({
     return () => {
       alive = false;
     };
-  }, [selectedExecution?.id]);
+  }, [selectedExecution?.id, propiedadesPermitidasSafe]);
 
   async function consultarPeriodo() {
     await cargarRecorridos(fechaInicio, fechaFin);

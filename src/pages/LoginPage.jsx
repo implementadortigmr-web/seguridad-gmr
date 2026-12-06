@@ -7,7 +7,7 @@ import {
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import MessageBox from "../components/MessageBox";
-import { routeForRole } from "../utils/roles";
+import { routeForProfile } from "../utils/roles";
 
 const AUTH_DOMAIN = "seguridadgmr.local";
 
@@ -76,8 +76,8 @@ export default function LoginPage({ mode = "guardia" }) {
   useEffect(() => {
     if (!profile?.rol) return;
 
-    navigate(routeForRole(profile.rol), { replace: true });
-  }, [profile, navigate]);
+    navigate(routeForProfile(profile, !isAdminMode) || "/", { replace: true });
+  }, [profile, navigate, isAdminMode]);
 
   async function handleSubmit(event) {
     event.preventDefault();

@@ -4,6 +4,7 @@ import {
   getDocs,
   serverTimestamp,
   updateDoc,
+  query, where,
 } from "firebase/firestore";
 import { db } from "./firebase";
 
@@ -46,10 +47,13 @@ function obtenerTimestampIncidencia(incidencia) {
   return fecha ? fecha.getTime() : 0;
 }
 
-export async function listarIncidenciasAdmin() {
-  const snapshot = await getDocs(collection(db, "incidencias"));
-
-  return snapshot.docs
+export async function listarIncidenciasAdmin(propiedadesPermitidas = null) {
+  const ids = Array.isArray(propiedadesPermitidas) ? [...new Set(propiedadesPermitidas.filter(Boolean))] : null;
+  const scopes = !ids || ids.includes('*') ? [null] : ids;
+  const snapshots = await Promise.all(scopes.map(id => getDocs(id
+    ? query(collection(db, "incidencias"), where("propiedadId", "==", id))
+    : collection(db, "incidencias"))));
+  return snapshots.flatMap(snapshot => snapshot.docs)
     .map((documento) => ({
       id: documento.id,
       ...documento.data(),

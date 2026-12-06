@@ -3,6 +3,7 @@ import { PERMISOS, tienePermiso } from "../../../shared/perfilesAcceso";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import {
   Camera,
+  Info,
   ClipboardList,
   LogOut,
   RefreshCcw,
@@ -61,6 +62,7 @@ export default function GuardiaDashboard() {
   };
 
   function handleRefresh() {
+    guardia.refreshDevicePolicy?.();
     guardia.loadRoutes?.();
     guardia.loadPendingSync?.();
     guardia.loadPausedExecutions?.();
@@ -125,7 +127,20 @@ export default function GuardiaDashboard() {
     <section className="guardia-page">
       <div className="guardia-topbar">
         <div>
-          <span className="guardia-kicker">Seguridad GMR</span>
+          <div className="guardia-brand-row">
+            <span className="guardia-kicker">Seguridad GMR</span>
+            {guardia.deviceRoutePolicy?.habilitado && (
+              <details className="guardia-device-info">
+                <summary aria-label="Información del celular" title="Información del celular"><Info size={19} /></summary>
+                <div className="guardia-device-info-popover">
+                  <strong>Información del celular</strong>
+                  <p>ID del celular (para Administración):</p>
+                  <code className="guardia-device-route-id">{guardia.deviceInfo?.nativeDeviceId || 'No disponible. Pulsa Actualizar.'}</code>
+                  <p>{!guardia.deviceRoutePolicy.restriccion ? 'Sin configuración validada' : guardia.deviceRoutePolicy.restriccion.activo ? 'Filtro por celular activo' : 'Filtro por celular desactivado'}{guardia.deviceRoutePolicy.origen === 'cache' ? ' · Última configuración validada' : ''}</p>
+                </div>
+              </details>
+            )}
+          </div>
           <h1>Panel de guardia</h1>
           <p>
             {guardia.profileName} ·{" "}
@@ -204,7 +219,15 @@ export default function GuardiaDashboard() {
       )}
 
       {!guardia.showingExecution && activeSection === "asistencia" && canAttendance && (
-        <Suspense fallback={<p>Cargando asistencia...</p>}><AsistenciaModulo /></Suspense>
+        <Suspense fallback={<p>Cargando asistencia...</p>}>
+          <AsistenciaModulo
+            filtroCelular={guardia.deviceRoutePolicy.habilitado}
+            configuracionValidada={Boolean(guardia.deviceRoutePolicy.restriccion)}
+            propiedadesCelular={guardia.routeProperties}
+            dispositivoId={guardia.deviceInfo?.nativeDeviceId || ''}
+            onActualizarCelular={guardia.refreshDevicePolicy}
+          />
+        </Suspense>
       )}
 
       {!guardia.showingExecution && activeSection === "recorridos" && canRoutes && (
@@ -255,12 +278,17 @@ export default function GuardiaDashboard() {
             </section>
           )}
 
-          {(!guardia.pausedExecutions ||
-            guardia.pausedExecutions.length === 0) && (
-            <RouteList
-              groupedRoutes={guardia.groupedRoutes}
-              onStartRoute={guardia.startRoute}
-            />
+          {(!guardia.pausedExecutions || guardia.pausedExecutions.length === 0) && (
+            !guardia.deviceRoutePolicy?.restriccion ? (
+              <div className="guardia-locked-routes-card">
+                <h3>Validando configuración de recorridos</h3>
+                <p>{guardia.deviceRoutePolicy?.origen === 'sin_id' ? 'No se pudo identificar el celular. Pulsa Actualizar.' : guardia.deviceRoutePolicy?.origen === 'denegado' ? 'No fue posible consultar la configuración. Contacta a Sistemas y pulsa Actualizar.' : 'Conéctate a internet para validar este celular por primera vez o pulsa Actualizar. No se pierden recorridos pendientes.'}</p>
+              </div>
+            ) : guardia.deviceRoutePolicy.restriccion.activo && guardia.routeProperties.length === 0 ? (
+              <div className="guardia-locked-routes-card"><h3>No hay propiedades habilitadas para recorridos</h3><p>Las propiedades de este celular y del usuario no coinciden. Contacta al administrador.</p></div>
+            ) : (
+              guardia.routesLoading ? <p>Cargando recorridos...</p> : <RouteList groupedRoutes={guardia.groupedRoutes} onStartRoute={guardia.startRoute} />
+            )
           )}
 
           {guardia.pausedExecutions?.length > 0 && (
@@ -300,10 +328,14 @@ export default function GuardiaDashboard() {
             </div>
           )}
 
-          <IncidentTypeList
-            groupedRoutes={guardia.groupedRoutes}
-            onOpenIncident={guardia.openIncidentModal}
-          />
+          {!guardia.deviceRoutePolicy.restriccion ? (
+            <MessageBox type="warning">Conéctate a internet o pulsa Actualizar para validar las propiedades del celular.</MessageBox>
+          ) : guardia.routesLoading ? <p>Cargando propiedades...</p> : (
+            <IncidentTypeList
+              groupedRoutes={guardia.incidentGroups}
+              onOpenIncident={guardia.openIncidentModal}
+            />
+          )}
         </>
       )}
 

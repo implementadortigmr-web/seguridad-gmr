@@ -40,6 +40,7 @@ function fechasTexto(row = {}) {
 }
 
 function partidasDe(req = {}) {
+  if (Array.isArray(req.partidasAutorizadas) && req.partidasAutorizadas.length) return req.partidasAutorizadas;
   if (Array.isArray(req.partidas) && req.partidas.length) return req.partidas;
   if (!req.puestoId && !req.puestoNombre) return [];
   return [{
@@ -92,18 +93,6 @@ function lines(doc, value, width) {
   return doc.splitTextToSize(clean(value) || '—', Math.max(20, width));
 }
 
-function statusLabel(value) {
-  if (value === 'autorizada') return 'AUTORIZADA';
-  if (value === 'rechazada') return 'RECHAZADA';
-  return 'PENDIENTE';
-}
-
-function statusColor(value) {
-  if (value === 'autorizada') return C.green;
-  if (value === 'rechazada') return C.red;
-  return C.amber;
-}
-
 function drawHeader(doc, req, logo) {
   const W = doc.internal.pageSize.getWidth();
   const M = 32;
@@ -133,14 +122,9 @@ function drawHeader(doc, req, logo) {
   font(doc, 10, 'bold', C.white);
   doc.text(clean(req.propiedadNombre) || 'Grupo México Real', 205, 57);
   font(doc, 8.5, 'normal', C.white);
-  doc.text(`Folio: ${clean(req.folio) || 'Pendiente'}`, W - M, 36, { align: 'right' });
+  doc.text(`Folio: ${clean(req.folio) || 'Sin folio'}`, W - M, 36, { align: 'right' });
   doc.text(`Fecha de elaboración: ${fecha(String(req.creadoEn || '').slice(0, 10))}`, W - M, 53, { align: 'right' });
 
-  const color = statusColor(req.estado);
-  doc.setFillColor(...color);
-  doc.roundedRect(W - M - 102, 67, 102, 21, 5, 5, 'F');
-  font(doc, 8.5, 'bold', C.white);
-  doc.text(statusLabel(req.estado), W - M - 51, 81, { align: 'center' });
   return 124;
 }
 
@@ -200,8 +184,8 @@ function narrative(doc, label, value, y, minHeight = 48) {
 
 function drawDetailHeader(doc, y) {
   const M = 32;
-  const widths = [125, 120, 115, 55, 45, 88];
-  const labels = ['DÍAS SOLICITADOS', 'PUESTO', 'HORARIO', 'PERSONAS', 'DÍAS', 'TURNOS-PERSONA'];
+  const widths = [155, 140, 143, 65, 45];
+  const labels = ['DÍAS SOLICITADOS', 'PUESTO', 'HORARIO', 'PERSONAS', 'DÍAS'];
   const totalWidth = widths.reduce((sum, width) => sum + width, 0);
 
   // Pintar la banda completa ANTES de escribir cualquier texto.
@@ -236,7 +220,6 @@ function drawDetailRow(doc, row, y, widths) {
     `${row.horaInicio || ''} - ${row.horaFin || ''}${row.horarioNombre ? ` · ${row.horarioNombre}` : ''}`,
     String(Number(row.cantidadPersonas || 0)),
     String(days),
-    String(days * Number(row.cantidadPersonas || 0)),
   ];
   const wrapped = values.map((value, index) => lines(doc, value, widths[index] - 10));
   const maxLines = Math.max(...wrapped.map((item) => item.length), 1);
@@ -305,7 +288,6 @@ export async function crearRequisicionPersonalPDF(requisicion = {}) {
   const [{ jsPDF }, logo] = await Promise.all([import('jspdf'), cargarLogo()]);
   const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'letter' });
   const partidas = partidasDe(requisicion);
-  const turnosPersona = partidas.reduce((sum, row) => sum + Number(row.cantidadPersonas || 0) * fechasPartida(row).length, 0);
   let y = drawHeader(doc, requisicion, logo);
   y = sectionBand(doc, 'Datos generales', y);
   y = rowFields(doc, [
@@ -314,7 +296,6 @@ export async function crearRequisicionPersonalPDF(requisicion = {}) {
   ], y, 43);
   y = rowFields(doc, [
     { label: 'Necesidades / renglones', value: partidas.length, bold: true },
-    { label: 'Turnos-persona solicitados', value: turnosPersona, bold: true },
   ], y, 40);
   y = sectionBand(doc, 'Motivo', y);
   y = narrative(doc, 'Motivo', requisicion.motivo, y, 39);

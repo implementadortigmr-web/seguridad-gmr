@@ -1,4 +1,4 @@
-import { PERMISOS, tienePermiso } from './perfilesAcceso.js';
+import { PERMISOS, tienePermiso, puedeOperarAPK } from './perfilesAcceso.js';
 
 export const TIPOS_PERSONAL = ['eventual', 'practicante', 'personal_mexico'];
 export const MODULO_ASISTENCIA = 'asistencia';
@@ -60,9 +60,7 @@ export function puedeAdministrarPuestos(profile) {
 }
 
 export function puedeRegistrarAsistencia(profile) {
-  return profile?.activo === true
-    && ['guardia', 'asistencia'].includes(profile.rol)
-    && tienePermiso(profile, PERMISOS.OPERAR_ASISTENCIA);
+  return puedeOperarAPK(profile, PERMISOS.OPERAR_ASISTENCIA);
 }
 
 export function puedeVerPropiedad(profile, propiedadId) {

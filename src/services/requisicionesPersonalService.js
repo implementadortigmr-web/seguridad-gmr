@@ -23,8 +23,12 @@ export function crearRequisicionPersonal(data) {
   return call('requisicionesCrear', data);
 }
 
-export function autorizarRequisicionPersonal(requisicionId) {
-  return call('requisicionesAutorizar', { requisicionId });
+export function autorizarRequisicionPersonal(requisicionId, cantidadesAutorizadas, motivoAjuste, respaldoFirma, confirmoPapeletaFirmada) {
+  return call('requisicionesAutorizar', { requisicionId, cantidadesAutorizadas, motivoAjuste, respaldoFirma, confirmoPapeletaFirmada });
+}
+
+export function descargarRespaldoRequisicion(requisicionId) {
+  return call('requisicionesDescargarRespaldo', { requisicionId });
 }
 
 export function rechazarRequisicionPersonal(requisicionId, motivoRechazo) {

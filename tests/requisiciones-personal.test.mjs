@@ -18,6 +18,14 @@ const base = {
   personasPropuestas: '',
 };
 
+// A small signature-shaped PDF fixture; these tests validate server plumbing,
+// not the authenticity of a handwritten signature or the PDF parser.
+const respaldoPrueba = { nombre: 'papeleta.pdf', contenido: Buffer.from('%PDF-1.4\n% documento de prueba\n%%EOF').toString('base64') };
+function approvalPayload(h, requisicionId, overrides = {}) {
+  const row = h.docs.get(`requisicionesPersonal/${requisicionId}`);
+  return { requisicionId, cantidadesAutorizadas: row?.partidas?.length ? row.partidas.map(p => p.cantidadPersonas) : [row?.cantidadPersonas], respaldoFirma: respaldoPrueba, confirmoPapeletaFirmada: true, ...overrides };
+}
+
 test('perfil solicitante queda restringido al modulo de requisiciones', () => {
   const permisos = read('shared/perfilesAcceso.js');
   const app = read('src/App.jsx');
@@ -61,7 +69,7 @@ test('RH existente con permiso de planeacion conserva autorizacion por compatibi
   const h = fixture();
   h.docs.get('usuarios/rh').permisosSistema = [h.permisos.PERMISOS.PLANEACION_PERSONAL];
   const created = await h.call('requisicionesCrear', base, 'solicitante');
-  const result = await h.call('requisicionesAutorizar', { requisicionId: created.requisicionId }, 'rh');
+  const result = await h.call('requisicionesAutorizar', approvalPayload(h, created.requisicionId), 'rh');
   assert.equal(result.necesidadesIds.length, 2);
   assert.equal(h.docs.get(`requisicionesPersonal/${created.requisicionId}`).estado, 'autorizada');
 });
@@ -69,7 +77,7 @@ test('RH existente con permiso de planeacion conserva autorizacion por compatibi
 test('autorizar requisicion crea necesidades de todos los dias del periodo', async () => {
   const h = fixture();
   const created = await h.call('requisicionesCrear', base, 'solicitante');
-  const result = await h.call('requisicionesAutorizar', { requisicionId: created.requisicionId }, 'rh');
+  const result = await h.call('requisicionesAutorizar', approvalPayload(h, created.requisicionId), 'rh');
   assert.equal(result.necesidadesIds.length, 2);
   assert.equal(result.creadas, 2);
   for (const id of result.necesidadesIds) {
@@ -91,7 +99,7 @@ test('autorizar suma la requisicion a una necesidad existente sin borrar su plan
     fechas: ['2026-10-30'], observaciones: 'Necesidad previa',
   }, 'rh');
   const created = await h.call('requisicionesCrear', { ...base, fechaHasta: '2026-10-30' }, 'solicitante');
-  const result = await h.call('requisicionesAutorizar', { requisicionId: created.requisicionId }, 'rh');
+  const result = await h.call('requisicionesAutorizar', approvalPayload(h, created.requisicionId), 'rh');
   assert.equal(result.actualizadas, 1);
   const need = h.docs.get(`necesidadesPersonal/${result.necesidadesIds[0]}`);
   assert.equal(need.cantidadNecesaria, 5);
@@ -115,7 +123,7 @@ test('encabezado del detalle PDF usa una sola banda oscura para que todos los ti
   assert.match(pdf, /'PUESTO'/);
   assert.match(pdf, /'HORARIO'/);
   assert.match(pdf, /'PERSONAS'/);
-  assert.match(pdf, /'TURNOS-PERSONA'/);
+  assert.doesNotMatch(pdf, /'TURNOS-PERSONA'/);
   assert.doesNotMatch(pdf, /widths\.forEach\(\(width, index\) => \{\s*doc\.rect\(x, y, width, 24, 'F'\)/);
 });
 
@@ -178,7 +186,7 @@ test('autorizar requisicion multiple crea todas las necesidades con sus cantidad
       { puestoId: 'seguridad', horarioId: 'dia', cantidadPersonas: 1, fechaDesde: '2026-11-03', fechaHasta: '2026-11-04' },
     ],
   }, 'solicitante');
-  const result = await h.call('requisicionesAutorizar', { requisicionId: created.requisicionId }, 'rh');
+  const result = await h.call('requisicionesAutorizar', approvalPayload(h, created.requisicionId), 'rh');
   assert.equal(result.necesidadesIds.length, 4);
   assert.equal(result.creadas, 4);
   const needs = result.necesidadesIds.map((id) => h.docs.get(`necesidadesPersonal/${id}`));
@@ -197,7 +205,7 @@ test('partidas coincidentes en una misma requisicion se consolidan al autorizar'
       { puestoId: 'mesero', horarioId: 'dia', cantidadPersonas: 3, fechaDesde: '2026-11-02', fechaHasta: '2026-11-02' },
     ],
   }, 'solicitante');
-  const result = await h.call('requisicionesAutorizar', { requisicionId: created.requisicionId }, 'rh');
+  const result = await h.call('requisicionesAutorizar', approvalPayload(h, created.requisicionId), 'rh');
   assert.equal(result.necesidadesIds.length, 1);
   assert.equal(h.docs.get(`necesidadesPersonal/${result.necesidadesIds[0]}`).cantidadNecesaria, 5);
 });
@@ -213,7 +221,7 @@ test('UI de requisicion multiple permite agregar editar eliminar y enviar una so
   assert.match(panel, /Enviar requisición completa/);
   assert.match(panel, /turnos-persona/);
   assert.match(pdf, /Detalle solicitado/);
-  assert.match(pdf, /TURNOS-PERSONA/);
+  assert.doesNotMatch(pdf, /TURNOS-PERSONA/i);
 });
 
 test('requisicion con calendario usa solo los dias seleccionados y no rellena intermedios', async () => {
@@ -229,7 +237,7 @@ test('requisicion con calendario usa solo los dias seleccionados y no rellena in
   assert.deepEqual(req.partidas[0].fechas, ['2026-11-02', '2026-11-04', '2026-11-06']);
   assert.equal(req.partidas[0].diasSolicitados, 3);
   assert.equal(req.turnosPersonaSolicitados, 9);
-  const result = await h.call('requisicionesAutorizar', { requisicionId: created.requisicionId }, 'rh');
+  const result = await h.call('requisicionesAutorizar', approvalPayload(h, created.requisicionId), 'rh');
   assert.equal(result.necesidadesIds.length, 3);
   const fechas = result.necesidadesIds.map((id) => h.docs.get(`necesidadesPersonal/${id}`).fecha).sort();
   assert.deepEqual(fechas, ['2026-11-02', '2026-11-04', '2026-11-06']);
@@ -247,4 +255,88 @@ test('UI de requisicion usa un calendario multiseleccion en lugar de Del y Al', 
   assert.doesNotMatch(panel, /className="field-label">Al/);
   assert.match(css, /requisition-calendar-grid/);
   assert.match(pdf, /DÍAS SOLICITADOS/);
+});
+
+
+test('la autorizacion exige papeleta y cantidades en el servidor antes de modificar Planeacion', async () => {
+  const h = fixture();
+  const created = await h.call('requisicionesCrear', base, 'solicitante');
+  const id = created.requisicionId;
+  for (const payload of [
+    approvalPayload(h, id, { respaldoFirma: undefined }),
+    approvalPayload(h, id, { confirmoPapeletaFirmada: false }),
+    approvalPayload(h, id, { respaldoFirma: { nombre: 'falso.pdf', contenido: Buffer.from('no es pdf').toString('base64') } }),
+    approvalPayload(h, id, { cantidadesAutorizadas: [3] }),
+    approvalPayload(h, id, { cantidadesAutorizadas: [0] }),
+    approvalPayload(h, id, { cantidadesAutorizadas: [1] }),
+    approvalPayload(h, id, { cantidadesAutorizadas: [1.5], motivoAjuste: 'Cambio' }),
+    approvalPayload(h, id, { cantidadesAutorizadas: [] }),
+  ]) {
+    await assert.rejects(h.call('requisicionesAutorizar', payload, 'rh'), e => e.code === 'invalid-argument');
+    assert.equal(h.docs.get(`requisicionesPersonal/${id}`).estado, 'pendiente_autorizacion');
+    assert.equal([...h.docs.keys()].filter(k => k.startsWith('necesidadesPersonal/')).length, 0);
+    assert.equal(h.objects.size, 0);
+  }
+});
+
+test('autorizacion parcial conserva original, aplica cantidades, protege respaldo y reintento', async () => {
+  const h = fixture();
+  const created = await h.call('requisicionesCrear', { ...base, partidas: [
+    { puestoId: 'mesero', horarioId: 'dia', cantidadPersonas: 2, fechas: ['2026-11-02', '2026-11-04'] },
+    { puestoId: 'seguridad', horarioId: 'dia', cantidadPersonas: 1, fechas: ['2026-11-03'] },
+  ] }, 'solicitante');
+  const id = created.requisicionId;
+  const payload = approvalPayload(h, id, { cantidadesAutorizadas: [1, 0], motivoAjuste: 'Se autoriza solo un mesero.' });
+  const result = await h.call('requisicionesAutorizar', payload, 'rh');
+  assert.equal(result.necesidadesIds.length, 2);
+  assert.equal(result.turnosPersonaSolicitados, 5);
+  assert.equal(result.turnosPersonaAutorizados, 2);
+  const row = h.docs.get(`requisicionesPersonal/${id}`);
+  assert.deepEqual(row.partidas.map(p => p.cantidadPersonas), [2, 1]);
+  assert.deepEqual(row.cantidadesAutorizadas, [1, 0]);
+  assert.equal(row.partidasAutorizadas.length, 1);
+  assert.equal(row.partidasAutorizadas[0].cantidadPersonas, 1);
+  assert.equal(row.partidasAutorizadas[0].cantidadSolicitada, 2);
+  assert.equal(row.estado, 'autorizada');
+  assert.equal(row.respaldoFirma.mime, 'application/pdf');
+  assert.equal(h.objects.size, 1);
+  assert.equal(h.objects.get(row.respaldoFirma.path).opts.preconditionOpts.ifGenerationMatch, 0);
+  assert.equal(h.objects.get(row.respaldoFirma.path).opts.metadata.cacheControl, 'private, no-store');
+  for (const needId of result.necesidadesIds) assert.equal(h.docs.get(`necesidadesPersonal/${needId}`).cantidadNecesaria, 1);
+  const repeat = await h.call('requisicionesAutorizar', payload, 'rh');
+  assert.equal(repeat.repetido, true);
+  assert.equal(h.objects.size, 1);
+  for (const needId of result.necesidadesIds) assert.equal(h.docs.get(`necesidadesPersonal/${needId}`).cantidadNecesaria, 1);
+  assert.equal((await h.call('requisicionesDescargarRespaldo', { requisicionId: id }, 'rh')).contenido, respaldoPrueba.contenido);
+  assert.equal((await h.call('requisicionesDescargarRespaldo', { requisicionId: id }, 'solicitante')).contenido, respaldoPrueba.contenido);
+  h.docs.set('usuarios/otro', { ...h.docs.get('usuarios/solicitante'), nombre: 'Otro solicitante' });
+  await assert.rejects(h.call('requisicionesDescargarRespaldo', { requisicionId: id }, 'otro'), e => e.code === 'permission-denied');
+  await assert.rejects(h.call('requisicionesDescargarRespaldo', { requisicionId: id }, 'guardia'), e => e.code === 'permission-denied');
+  h.docs.get('usuarios/rh').propiedadesPermitidas = ['otra'];
+  await assert.rejects(h.call('requisicionesDescargarRespaldo', { requisicionId: id }, 'rh'), e => e.code === 'permission-denied');
+  const listed = (await h.call('requisicionesListar', {}, 'solicitante')).solicitudes[0];
+  assert.equal(listed.respaldoFirma.nombre, respaldoPrueba.nombre);
+  assert.equal(listed.respaldoFirma.path, undefined);
+  assert.equal(listed.respaldoFirma.sha256, undefined);
+});
+
+test('autorizacion previa sin papeleta conserva estado y no inventa evidencia', async () => {
+  const h = fixture();
+  const created = await h.call('requisicionesCrear', base, 'solicitante');
+  const row = h.docs.get(`requisicionesPersonal/${created.requisicionId}`);
+  row.estado = 'autorizada';
+  assert.equal((await h.call('requisicionesAutorizar', { requisicionId: created.requisicionId }, 'rh')).repetido, true);
+  await assert.rejects(h.call('requisicionesDescargarRespaldo', { requisicionId: created.requisicionId }, 'rh'), e => e.code === 'not-found');
+});
+
+test('la pantalla de revision y el PDF usan las cantidades aprobadas y no imprimen estado ni turnos-persona', () => {
+  const panel = read('src/pages/admin/RequisicionesPersonalPanel.jsx');
+  const pdf = read('src/services/pdfRequisicionPersonalService.js');
+  assert.match(panel, /Papeleta firmada \(obligatoria\)/);
+  assert.match(panel, /PDF con cantidades revisadas para firma/);
+  assert.match(panel, /Ver autorización/);
+  assert.match(panel, /partidasAutorizadas: approvedRows/);
+  assert.match(pdf, /req\.partidasAutorizadas/);
+  assert.doesNotMatch(pdf, /statusLabel|statusColor|TURNOS-PERSONA/i);
+  assert.match(pdf, /'DÍAS SOLICITADOS', 'PUESTO', 'HORARIO', 'PERSONAS', 'DÍAS'/);
 });

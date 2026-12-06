@@ -30,7 +30,8 @@ service cloud.firestore {
         || rol == 'guardia'
         || rol == 'rh'
         || rol == 'nominas'
-        || rol == 'asistencia';
+        || rol == 'asistencia'
+        || rol == 'solicitante' || rol == 'validador_pagos' || rol == 'tesoreria';
     }
 
     function datosUsuarioValidos() {
@@ -57,16 +58,42 @@ service cloud.firestore {
         && perfilActual().permisosSistema is list;
     }
 
+    function permisosFlexiblesActivos() {
+      return tienePermisosPersonalizados()
+        && perfilActual().keys().hasAny(['permisosFlexibles'])
+        && perfilActual().permisosFlexibles == true
+        && perfilActual().rol in ['supervisor', 'solicitante', 'rh', 'nominas', 'guardia', 'asistencia', 'validador_pagos', 'tesoreria'];
+    }
+
+    function permisoCatalogo(permiso) {
+      return permiso in [
+        'configuracion.personal', 'configuracion.puestos', 'configuracion.horarios',
+        'rh.planeacion_personal', 'rh.solicitar_personal', 'rh.autorizar_requisiciones_personal',
+        'asistencia.resolver_turnos_eventuales', 'reportes.recorridos', 'reportes.incidencias',
+        'reportes.eventuales', 'reportes.practicantes', 'reportes.mexico',
+        'operacion.recorridos', 'operacion.incidencias', 'operacion.asistencia',
+        'pagos.preparar_eventuales', 'pagos.validar_eventuales', 'pagos.consultar_eventuales',
+        'expedientes.capturar_ine', 'expedientes.consultar_ine'
+      ];
+    }
+
+    function operadorSeguridad() {
+      return esGuardia() || permisosFlexiblesActivos();
+    }
+
     function permisoBaseRol(permiso) {
       return esAdministrador()
         || (esRH() && permiso in [
-          'configuracion.personal', 'configuracion.puestos', 'configuracion.horarios', 'rh.planeacion_personal', 'asistencia.resolver_turnos_eventuales', 'reportes.eventuales', 'reportes.practicantes', 'reportes.mexico'
+          'configuracion.personal', 'configuracion.puestos', 'configuracion.horarios', 'rh.planeacion_personal', 'rh.solicitar_personal', 'rh.autorizar_requisiciones_personal', 'asistencia.resolver_turnos_eventuales', 'reportes.eventuales', 'reportes.practicantes', 'reportes.mexico'
         ])
+        || (usuarioActivo() && perfilActual().rol == 'solicitante' && permiso == 'rh.solicitar_personal')
+        || (usuarioActivo() && perfilActual().rol == 'validador_pagos' && permiso == 'pagos.validar_eventuales')
+        || (usuarioActivo() && perfilActual().rol == 'tesoreria' && permiso in ['pagos.consultar_eventuales', 'expedientes.consultar_ine'])
         || (esNominas() && permiso == 'reportes.mexico')
         || (esSupervisor() && permiso in ['reportes.recorridos', 'reportes.incidencias'])
         || (esGuardia() && (
           permiso in ['operacion.recorridos', 'operacion.incidencias']
-          || (perfilActual().modulosPermitidos is list
+          || (perfilActual().keys().hasAny(['modulosPermitidos']) && perfilActual().modulosPermitidos is list
             && perfilActual().modulosPermitidos.hasAny(['asistencia'])
             && permiso == 'operacion.asistencia')
         ))
@@ -75,9 +102,15 @@ service cloud.firestore {
 
     function permisoPermitidoRol(permiso) {
       return esAdministrador()
+        || (permisosFlexiblesActivos() && permisoCatalogo(permiso)
+          && (permiso != 'expedientes.capturar_ine' || esRH())
+          && (permiso != 'expedientes.consultar_ine' || perfilActual().rol == 'tesoreria'))
         || (esRH() && permiso in [
-          'configuracion.personal', 'configuracion.puestos', 'configuracion.horarios', 'rh.planeacion_personal', 'asistencia.resolver_turnos_eventuales', 'reportes.eventuales', 'reportes.practicantes', 'reportes.mexico'
+          'configuracion.personal', 'configuracion.puestos', 'configuracion.horarios', 'rh.planeacion_personal', 'rh.solicitar_personal', 'rh.autorizar_requisiciones_personal', 'asistencia.resolver_turnos_eventuales', 'reportes.eventuales', 'reportes.practicantes', 'reportes.mexico'
         ])
+        || (usuarioActivo() && perfilActual().rol == 'solicitante' && permiso == 'rh.solicitar_personal')
+        || (usuarioActivo() && perfilActual().rol == 'validador_pagos' && permiso == 'pagos.validar_eventuales')
+        || (usuarioActivo() && perfilActual().rol == 'tesoreria' && permiso in ['pagos.consultar_eventuales', 'expedientes.consultar_ine'])
         || (esNominas() && permiso == 'reportes.mexico')
         || (esSupervisor() && permiso in ['reportes.recorridos', 'reportes.incidencias'])
         || (esGuardia() && permiso in ['operacion.recorridos', 'operacion.incidencias', 'operacion.asistencia'])
@@ -111,18 +144,41 @@ service cloud.firestore {
       return puedeVerPropiedad(propiedadId)
         && (
           esAdministrador()
-          || tienePermisoSistema('configuracion.personal')
+          || (!permisosFlexiblesActivos() && tienePermisoSistema('configuracion.personal'))
           || (tipo == 'eventual' && tienePermisoSistema('reportes.eventuales'))
           || (tipo == 'practicante' && tienePermisoSistema('reportes.practicantes'))
           || (tipo == 'personal_mexico' && tienePermisoSistema('reportes.mexico'))
         );
     }
 
+    function propiedadesCuenta() {
+      return perfilActual().keys().hasAny(['propiedadesPermitidas'])
+        && perfilActual().propiedadesPermitidas is list
+        && perfilActual().propiedadesPermitidas.size() > 0
+        ? perfilActual().propiedadesPermitidas
+        : ((!permisosFlexiblesActivos() && esSupervisor()
+            && perfilActual().keys().hasAny(['propiedadesAsignadas'])
+            && perfilActual().propiedadesAsignadas is list
+            && perfilActual().propiedadesAsignadas.size() > 0)
+          ? perfilActual().propiedadesAsignadas
+          : (perfilActual().keys().hasAny(['propiedadId']) && perfilActual().propiedadId is string
+              ? ((!permisosFlexiblesActivos() && esSupervisor() && perfilActual().propiedadId == 'todas')
+                ? ['*'] : (perfilActual().propiedadId == 'todas' ? [] : [perfilActual().propiedadId])) : []));
+    }
+
+    function accesoGlobalPropiedades() {
+      return esAdministrador() || (!esAsistencia() && propiedadesCuenta().hasAny(['*']));
+    }
+
     function puedeVerPropiedad(propiedadId) {
-      return esAdministrador()
-        || perfilActual().propiedadesPermitidas.hasAny(['*'])
-        || perfilActual().propiedadesPermitidas.hasAny([propiedadId])
-        || perfilActual().propiedadId == propiedadId;
+      return esAdministrador() || (esAsistencia()
+        ? propiedadesCuenta().size() == 1 && propiedadesCuenta().hasAny([propiedadId])
+        : accesoGlobalPropiedades() || propiedadesCuenta().hasAny([propiedadId]));
+    }
+
+    function puedeLeerReporteSeguridad(permiso) {
+      return tienePermisoSistema(permiso) && (accesoGlobalPropiedades()
+        || (resource.data.propiedadId is string && puedeVerPropiedad(resource.data.propiedadId)));
     }
 
     match /usuarios/{usuarioId} {
@@ -146,7 +202,8 @@ service cloud.firestore {
     match /puestos/{puestoId} {
       allow read: if esAdministrador()
         || tienePermisoSistema('configuracion.personal')
-        || tienePermisoSistema('configuracion.puestos');
+        || tienePermisoSistema('configuracion.puestos')
+        || tienePermisoSistema('asistencia.resolver_turnos_eventuales');
       allow write: if false;
     }
 
@@ -204,8 +261,8 @@ service cloud.firestore {
 
     match /asignacionesRecorridos/{asignacionId} {
       allow read: if usuarioActivo()
-        && (esAdministrador() || (esSupervisor() && tienePermisoSistema('reportes.recorridos'))
-          || (esGuardia() && tienePermisoSistema('operacion.recorridos') && resource.data.guardiaId == request.auth.uid));
+        && (esAdministrador() || puedeLeerReporteSeguridad('reportes.recorridos')
+          || (operadorSeguridad() && tienePermisoSistema('operacion.recorridos') && resource.data.guardiaId == request.auth.uid));
       allow create, update: if esAdministrador()
         && request.resource.data.plantillaId is string
         && request.resource.data.plantillaNombre is string
@@ -245,11 +302,39 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Piloto operativo: solo Administración configura el filtro del celular.
+    // Se conserva el nombre de colección para aprovechar las asignaciones existentes.
+    // Las reglas de sincronización histórica no se endurecen por cambios del filtro.
+    match /restriccionesRecorridosDispositivo/{dispositivoId} {
+      allow get: if esAdministrador()
+        || (esGuardia() && (tienePermisoSistema('operacion.recorridos')
+          || tienePermisoSistema('operacion.incidencias')
+          || tienePermisoSistema('operacion.asistencia')))
+        || ((esAsistencia() || permisosFlexiblesActivos()) && (tienePermisoSistema('operacion.recorridos')
+          || tienePermisoSistema('operacion.incidencias') || tienePermisoSistema('operacion.asistencia')));
+      allow list: if esAdministrador();
+      allow create, update: if esAdministrador()
+        && dispositivoId.matches('^[A-Za-z0-9_-]{1,128}$')
+        && dispositivoId != 'dispositivo-alpha'
+        && request.resource.data.keys().hasOnly(['nombre', 'activo', 'propiedadesIds', 'actualizadoEn', 'actualizadoPor'])
+        && request.resource.data.nombre is string
+        && request.resource.data.nombre.size() > 0
+        && request.resource.data.nombre.size() <= 120
+        && request.resource.data.activo is bool
+        && request.resource.data.propiedadesIds is list
+        && request.resource.data.propiedadesIds.size() <= 100
+        && !request.resource.data.propiedadesIds.hasAny(['*', 'todas'])
+        && (!request.resource.data.activo || request.resource.data.propiedadesIds.size() > 0)
+        && request.resource.data.actualizadoEn == request.time
+        && request.resource.data.actualizadoPor == request.auth.uid;
+      allow delete: if false;
+    }
+
     match /ejecucionesRecorridos/{ejecucionId} {
       allow read: if usuarioActivo()
-        && (esAdministrador() || (esSupervisor() && tienePermisoSistema('reportes.recorridos'))
-          || (esGuardia() && tienePermisoSistema('operacion.recorridos') && resource.data.guardiaId == request.auth.uid));
-      allow create, update: if esGuardia()
+        && (esAdministrador() || puedeLeerReporteSeguridad('reportes.recorridos')
+          || (operadorSeguridad() && tienePermisoSistema('operacion.recorridos') && resource.data.guardiaId == request.auth.uid));
+      allow create, update: if operadorSeguridad()
         && tienePermisoSistema('operacion.recorridos')
         && request.resource.data.guardiaId == request.auth.uid
         && request.resource.data.propiedadId is string
@@ -261,9 +346,9 @@ service cloud.firestore {
 
     match /evidenciasPuntos/{evidenciaId} {
       allow read: if usuarioActivo()
-        && (esAdministrador() || (esSupervisor() && tienePermisoSistema('reportes.recorridos'))
-          || (esGuardia() && tienePermisoSistema('operacion.recorridos') && resource.data.guardiaId == request.auth.uid));
-      allow create, update: if esGuardia()
+        && (esAdministrador() || puedeLeerReporteSeguridad('reportes.recorridos')
+          || (operadorSeguridad() && tienePermisoSistema('operacion.recorridos') && resource.data.guardiaId == request.auth.uid));
+      allow create, update: if operadorSeguridad()
         && tienePermisoSistema('operacion.recorridos')
         && request.resource.data.guardiaId == request.auth.uid
         && request.resource.data.propiedadId is string
@@ -277,17 +362,25 @@ service cloud.firestore {
 
     match /incidencias/{incidenciaId} {
       allow read: if usuarioActivo()
-        && (esAdministrador() || (esSupervisor() && tienePermisoSistema('reportes.incidencias'))
-          || (esGuardia() && tienePermisoSistema('operacion.incidencias') && resource.data.guardiaId == request.auth.uid));
-      allow create: if esGuardia()
+        && (esAdministrador() || puedeLeerReporteSeguridad('reportes.incidencias')
+          || (operadorSeguridad() && tienePermisoSistema('operacion.incidencias') && resource.data.guardiaId == request.auth.uid));
+      allow create: if operadorSeguridad()
         && tienePermisoSistema('operacion.incidencias')
         && request.resource.data.guardiaId == request.auth.uid
         && request.resource.data.propiedadId is string
         && puedeVerPropiedad(request.resource.data.propiedadId)
         && request.resource.data.tipo in ['proveedor', 'hechos_relevantes'];
       allow update: if usuarioActivo()
-        && (esAdministrador() || (esSupervisor() && tienePermisoSistema('reportes.incidencias'))
-          || (esGuardia() && tienePermisoSistema('operacion.incidencias') && resource.data.guardiaId == request.auth.uid));
+        && (esAdministrador() || (puedeLeerReporteSeguridad('reportes.incidencias')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'estado', 'actualizadoEn', 'revisadaPor', 'revisadaPorNombre', 'enRevisionEn',
+            'resueltaEn', 'resueltaPor', 'resueltaPorNombre', 'comentarioResolucion', 'reabiertaEn'])
+          && request.resource.data.estado in ['abierta', 'en_revision', 'resuelta']
+          && request.resource.data.revisadaPor == request.auth.uid)
+          || (operadorSeguridad() && tienePermisoSistema('operacion.incidencias')
+            && resource.data.guardiaId == request.auth.uid
+            && request.resource.data.guardiaId == resource.data.guardiaId
+            && request.resource.data.propiedadId == resource.data.propiedadId));
       allow delete: if false;
     }
 
@@ -298,13 +391,15 @@ service cloud.firestore {
 
     match /asistenciaPersonal/{empleadoId} {
       allow read: if usuarioActivo()
-        && puedeLeerAsistenciaTipo(resource.data.tipo, resource.data.propiedadId)
+        && (puedeLeerAsistenciaTipo(resource.data.tipo, resource.data.propiedadId)
+          || (resource.data.tipo in ['eventual', 'practicante']
+            && tienePermisoSistema('configuracion.personal') && puedeVerPropiedad(resource.data.propiedadId)))
         || (usuarioActivo()
           && resource.data.propiedadesPermitidas is list
           && resource.data.propiedadesPermitidas.hasAny(perfilActual().propiedadesPermitidas)
           && (
             esAdministrador()
-            || tienePermisoSistema('configuracion.personal')
+            || (tienePermisoSistema('configuracion.personal') && (!permisosFlexiblesActivos() || resource.data.tipo in ['eventual', 'practicante']))
             || (resource.data.tipo == 'eventual' && tienePermisoSistema('reportes.eventuales'))
             || (resource.data.tipo == 'practicante' && tienePermisoSistema('reportes.practicantes'))
             || (resource.data.tipo == 'personal_mexico' && tienePermisoSistema('reportes.mexico'))
@@ -338,10 +433,19 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    match /pagosSemanalesEventuales/{documento=**} {
+      allow read, write: if false;
+    }
+
     match /auditoria/{registroId} {
       allow read: if esAdministrador();
       allow write: if false;
     }
+
+    // Expedientes: incluso Administración usa exclusivamente Cloud Functions.
+    match /expedientesIdentificacion/{documento=**} { allow read, write: if false; }
+    match /expedientesPoliticas/{documento=**} { allow read, write: if false; }
+    match /expedientesAuditoria/{documento=**} { allow read, write: if false; }
 
     match /{documento=**} {
       allow read, write: if false;

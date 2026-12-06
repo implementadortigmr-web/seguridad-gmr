@@ -1,3 +1,5 @@
+import { prepararFilas } from './eventualesNomina.js';
+import { rangoPagoSemanal, construirCorteSemanal } from './pagosSemanales.js';
 import { tiempoMs, fechaHoraEnZona, fechaHoraLocalAMs, intervaloPlaneado, seTraslapan, candidatosDeEntrada, tarifaPlanificada, MAX_RESPALDO_BYTES } from './operacionEventuales.js';
 import { initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
@@ -16,6 +18,16 @@ import {
 
 import {
   expandirPerfilAcceso,
+  identificarPerfilAcceso,
+  tienePermisosFlexibles,
+  puedeOperarAPK,
+  puedeSolicitarRequisicion,
+  puedeAutorizarRequisicion,
+  puedeConsultarRequisiciones,
+  puedeConsultarPagosEventuales,
+  puedeCapturarIdentificacion,
+  puedeConsultarIdentificacion,
+  puedeAccederExpedientes,
   passwordCuentaMexico,
   PERMISOS,
   tienePermiso,
@@ -375,6 +387,40 @@ async function autorizarPropiedad(p, propiedadId, read = (ref) => ref.get()) {
   } };
 }
 
+// El ID lo declara la APK: control operativo, no autenticacion del hardware.
+// Las APK anteriores no mandan este campo y mantienen el contrato anterior.
+async function validarPropiedadDispositivo(dispositivoId, propiedadId, read = ref => ref.get()) {
+  if (dispositivoId === undefined) return { activo: false };
+  if (!idValido(dispositivoId) || dispositivoId === 'dispositivo-alpha') {
+    fail('invalid-argument', 'No se pudo identificar el celular. Actualiza la aplicacion.');
+  }
+  const snap = await read(db.doc(`restriccionesRecorridosDispositivo/${dispositivoId}`));
+  if (!snap.exists || snap.data()?.activo === false) return { activo: false };
+  const propiedadesIds = snap.data()?.propiedadesIds;
+  if (!Array.isArray(propiedadesIds) || !propiedadesIds.includes(propiedadId)) {
+    fail('permission-denied', 'Esta propiedad no esta habilitada para este celular. Actualiza o contacta a Sistemas.');
+  }
+  return { activo: true, propiedadesIds };
+}
+
+// Prevalidacion de NUEVAS capturas cuando hay internet. No se exige a registros
+// pendientes de sincronizar ni a recorridos que ya estaban iniciados.
+export const operacionValidarDispositivo = endpoint(async req => {
+  const actor = await perfil(req.auth.uid);
+  const { dispositivoId, propiedadId, operacion } = req.data || {};
+  const permiso = operacion === 'recorridos' ? PERMISOS.OPERAR_RECORRIDOS
+    : operacion === 'incidencias' ? PERMISOS.OPERAR_INCIDENCIAS : null;
+  if (!permiso || !puedeOperarAPK(actor, permiso)) {
+    fail('permission-denied', 'Tu perfil no tiene permiso para esta operacion.');
+  }
+  if (dispositivoId === undefined) fail('invalid-argument', 'Falta identificar el celular.');
+  if (!idValido(propiedadId) || !puedeVerPropiedad(actor, propiedadId)) fail('permission-denied', 'No tienes acceso a esta propiedad.');
+  const property = await db.doc(`propiedades/${propiedadId}`).get();
+  if (!property.exists || property.data()?.activo !== true) fail('failed-precondition', 'La propiedad no existe o esta inactiva.');
+  await validarPropiedadDispositivo(dispositivoId, propiedadId);
+  return { ok: true };
+});
+
 async function prepararMexico(uid) {
   const all = await db.collection('propiedades').get();
   const found = all.docs.filter((d) =>
@@ -468,7 +514,7 @@ export const seguridadGuardarUsuarioSistema = endpoint(async (req) => {
   if (['guardia', 'asistencia'].includes(access.rol) && !isEmail && !/^[A-Z0-9_-]{3,32}$/.test(shortUser)) {
     fail('invalid-argument', 'Usuario corto: 3 a 32 letras, numeros, guiones o guion bajo.');
   }
-  if (['administrador', 'supervisor', 'rh', 'solicitante', 'nominas'].includes(access.rol) && !isEmail) {
+  if (['administrador', 'supervisor', 'rh', 'solicitante', 'nominas', 'validador_pagos', 'tesoreria'].includes(access.rol) && !isEmail) {
     fail('invalid-argument', 'Administrador, supervisor, RH, solicitantes y Nóminas deben usar un correo válido.');
   }
   const email = isEmail ? acceso.trim().toLowerCase() : `${shortUser.toLowerCase()}@seguridadgmr.local`;
@@ -496,10 +542,17 @@ export const seguridadGuardarUsuarioSistema = endpoint(async (req) => {
   if (req.auth.uid === account.uid && (!activo || access.rol !== 'administrador')) {
     fail('failed-precondition', 'No puedes quitar tus propios permisos de administrador.');
   }
+  const ref = db.doc(`usuarios/${account.uid}`);
+  const old = await ref.get();
+  const anteriorPerfil = old.exists ? old.data() : null;
+  const mismoPerfil = anteriorPerfil && anteriorPerfil.rol === access.rol
+    && identificarPerfilAcceso(anteriorPerfil) === perfilAcceso;
+  const permisosFlexibles = Boolean(mismoPerfil && tienePermisosFlexibles(anteriorPerfil));
   let permisosUsuario;
   try {
-    permisosUsuario = permisosSistema === undefined
-      ? access.permisosSistema
+    permisosUsuario = permisosFlexibles
+      ? anteriorPerfil.permisosSistema
+      : permisosSistema === undefined ? access.permisosSistema
       : validarPermisosParaRol(access.rol, permisosSistema);
   } catch (e) {
     fail('invalid-argument', e.message);
@@ -519,11 +572,9 @@ export const seguridadGuardarUsuarioSistema = endpoint(async (req) => {
     await db.doc('configuracionAsistencia/mexico').set({ propiedadId: permisos[0], actualizadoEn: Timestamp.now() }, { merge: true });
   }
   const now = Timestamp.now();
-  const ref = db.doc(`usuarios/${account.uid}`);
-  const old = await ref.get();
   const values = {
     nombre: nombre.trim(), correo: account.email, usuario: isEmail ? '' : shortUser,
-    ...access, perfilAcceso, permisosSistema: permisosUsuario, propiedadesPermitidas: permisos,
+    ...access, perfilAcceso, permisosSistema: permisosUsuario, permisosFlexibles, propiedadesPermitidas: permisos,
     propiedadId: permisos.includes('*') ? 'todas' : permisos[0], activo,
     actualizadoEn: now, actualizadoPor: req.auth.uid,
   };
@@ -537,27 +588,29 @@ export const seguridadActualizarPermisosUsuario = endpoint(async (req) => {
   const actor = await administrador(req.auth.uid);
   const uid = String(req.data?.uid || '').trim();
   if (!idValido(uid)) fail('invalid-argument', 'Usuario inválido.');
-
   const ref = db.doc(`usuarios/${uid}`);
-  const old = await ref.get();
-  if (!old.exists) fail('not-found', 'El usuario ya no existe.');
-  const data = old.data();
-  if (data.rol === 'administrador') fail('failed-precondition', 'El Administrador conserva acceso total.');
-  let permisos;
-  try { permisos = validarPermisosParaRol(data.rol, req.data?.permisosSistema); }
-  catch (e) { fail('invalid-argument', e.message); }
-
-  const now = Timestamp.now();
-  await ref.update({ permisosSistema: permisos, actualizadoEn: now, actualizadoPor: actor.id });
-  await db.collection('auditoria').add({
-    accion: 'actualizar_permisos_usuario',
-    usuarioId: uid,
-    por: actor.id,
-    creadaEn: now,
-    anterior: Array.isArray(data.permisosSistema) ? data.permisosSistema : null,
-    nuevo: permisos,
+  const audit = db.collection('auditoria').doc();
+  return db.runTransaction(async tx => {
+    const [freshActor, old] = await Promise.all([tx.get(db.doc(`usuarios/${actor.id}`)), tx.get(ref)]);
+    if (freshActor.data()?.activo !== true || freshActor.data()?.rol !== 'administrador') {
+      fail('permission-denied', 'Tus permisos cambiaron.');
+    }
+    if (!old.exists) fail('not-found', 'El usuario ya no existe.');
+    const data = old.data();
+    if (data.rol === 'administrador') fail('failed-precondition', 'El Administrador conserva acceso total.');
+    let permisos;
+    try { permisos = validarPermisosParaRol(data.rol, req.data?.permisosSistema, { flexibles: true }); }
+    catch (e) { fail('invalid-argument', e.message); }
+    const now = Timestamp.now();
+    tx.update(ref, { permisosSistema: permisos, permisosFlexibles: true, actualizadoEn: now, actualizadoPor: actor.id });
+    tx.create(audit, {
+      accion: 'actualizar_permisos_usuario', usuarioId: uid, por: actor.id, creadaEn: now,
+      rol: data.rol, permisosFlexiblesAnterior: data.permisosFlexibles === true,
+      anterior: Array.isArray(data.permisosSistema) ? data.permisosSistema : null,
+      nuevo: permisos, permisosFlexibles: true,
+    });
+    return { ok: true, uid, permisosSistema: permisos, permisosFlexibles: true };
   });
-  return { ok: true, uid, permisosSistema: permisos };
 });
 
 export const asistenciaGuardarPuesto = endpoint(async (req) => {
@@ -1301,7 +1354,11 @@ export const asistenciaGuardarPerfilUsuario = endpoint(async (req) => {
         : 'Seguridad México debe tener solamente la propiedad México configurada.');
     }
     const now = Timestamp.now();
+    const anteriorPerfil = old.exists ? old.data() : null;
+    const conservaPermisos = anteriorPerfil?.rol === access.rol && identificarPerfilAcceso(anteriorPerfil) === perfilAcceso && tienePermisosFlexibles(anteriorPerfil);
     const values = { nombre: nombre.trim(), correo: cuenta.email, ...access, perfilAcceso,
+      permisosFlexibles: Boolean(conservaPermisos),
+      ...(conservaPermisos ? { permisosSistema: validarPermisosParaRol(access.rol, anteriorPerfil.permisosSistema, { flexibles: true }) } : {}),
       propiedadesPermitidas: permisos, propiedadId: permisos.includes('*') ? 'todas' : permisos[0],
       activo, actualizadoEn: now, actualizadoPor: req.auth.uid };
     tx.set(reference, { ...values, ...(old.exists ? {} : { creadoEn: now, creadoPor: req.auth.uid }) }, { merge: true });
@@ -1346,6 +1403,41 @@ function normalizarNombreEventual(nombre) {
   return normalizarClave(nombre).replace(/\s+/g, ' ').trim();
 }
 
+function propiedadesFichaPersonal(persona = {}) {
+  const ids = Array.isArray(persona.propiedadesPermitidas) && persona.propiedadesPermitidas.length
+    ? persona.propiedadesPermitidas : persona.propiedadId ? [persona.propiedadId] : [];
+  return [...new Set(ids.filter(id => typeof id === 'string' && id))];
+}
+
+async function buscarEventualesPorNombre(nombreNormalizado) {
+  // Se revisan tambien las fichas anteriores al indice de nombres (acentos y mayusculas).
+  const snap = await db.collection('asistenciaPersonal').where('tipo', '==', 'eventual').get();
+  return snap.docs.filter(d => normalizarNombreEventual(d.data()?.nombre) === nombreNormalizado);
+}
+
+async function leerReservaNombreEventual(tx, nombreNormalizado, empleadoId) {
+  const ref = db.doc(`asistenciaNombresEventuales/${hash(nombreNormalizado)}`);
+  const snap = await tx.get(ref);
+  const owner = snap.data()?.empleadoId;
+  let ocupado = false;
+  if (snap.exists && owner !== empleadoId) {
+    if (!idValido(owner)) fail('failed-precondition', 'La reserva del nombre necesita revision de Sistemas.');
+    const person = await tx.get(db.doc(`asistenciaPersonal/${owner}`));
+    // Una reserva antigua cuyo titular cambio de nombre puede recuperarse; una ficha eliminada sigue reservada.
+    ocupado = person.exists && person.data()?.tipo === 'eventual'
+      && normalizarNombreEventual(person.data()?.nombre) === nombreNormalizado;
+  }
+  return { ref, ocupado };
+}
+
+function comprobarAdminPersonalActual(snap) {
+  const actor = snap.data();
+  if (actor?.activo !== true || (actor.rol !== 'administrador' && !tienePermiso(actor, PERMISOS.ADMINISTRAR_PERSONAL))) {
+    fail('permission-denied', 'Tus permisos cambiaron.');
+  }
+  return actor;
+}
+
 function extraerRostroEventual(valor) {
   if (typeof valor !== 'string' || !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(valor) || valor.length > 400000) {
     fail('invalid-argument', 'Adjunta una fotografia de rostro en formato JPG (maximo 250 KB).');
@@ -1385,15 +1477,15 @@ export const eventualRegistrarSolicitudPublica = publicEndpoint(async (req) => {
   if (!idValido(puestoId)) fail('invalid-argument', 'Puesto no valido.');
   if (req.data?.aceptaRegistro !== true) fail('failed-precondition', 'Debes autorizar el uso de tus datos para registrarte.');
 
-  const [puestoSnap, operativas, mismaPersona, mismoTelefono, nombreExacto] = await Promise.all([
+  const [puestoSnap, operativas, nombreIndexado, mismoTelefono, nombreExacto] = await Promise.all([
     db.doc(`puestos/${puestoId}`).get(), propiedadesOperativasEventuales(),
-    db.doc(`asistenciaNombresEventuales/${hash(nombreNormalizado)}`).get(),
+    db.collection('asistenciaPersonal').where('nombreNormalizado', '==', nombreNormalizado).limit(10).get(),
     db.collection('asistenciaPersonal').where('telefono', '==', telefono).limit(30).get(),
     db.collection('asistenciaPersonal').where('nombre', '==', nombre).limit(10).get(),
   ]);
   if (!puestoSnap.exists || puestoSnap.data()?.activo !== true) fail('failed-precondition', 'El puesto ya no esta disponible.');
   if (!operativas.length || operativas.length > 100) fail('failed-precondition', 'No hay propiedades operativas disponibles.');
-  if (mismaPersona.exists || nombreExacto.docs.some((d) => d.data()?.tipo === 'eventual' && d.data()?.activo !== false) ||
+  if (nombreIndexado.docs.some(d => d.data()?.tipo === 'eventual') || nombreExacto.docs.some((d) => d.data()?.tipo === 'eventual') ||
     mismoTelefono.docs.some((d) => d.data()?.tipo === 'eventual' && normalizarNombreEventual(d.data()?.nombre || '') === nombreNormalizado)) {
     fail('already-exists', 'Este nombre ya esta registrado. Consulta con RH para recuperar tu QR; no hagas otro registro.');
   }
@@ -1403,7 +1495,6 @@ export const eventualRegistrarSolicitudPublica = publicEndpoint(async (req) => {
   const limitRef = db.doc(`asistenciaRegistroLimites/${hash(`${fecha}:${ip}`)}`);
   const solicitudRef = db.collection('solicitudesEventuales').doc();
   const personRef = db.collection('asistenciaPersonal').doc();
-  const nameRef = db.doc(`asistenciaNombresEventuales/${hash(nombreNormalizado)}`);
   const clave = codigoPersonal('eventual');
   const claveRef = db.doc(`asistenciaClaves/${clave}`);
   const fotoRostroPath = `eventuales/rostros/${personRef.id}.jpg`;
@@ -1422,14 +1513,14 @@ export const eventualRegistrarSolicitudPublica = publicEndpoint(async (req) => {
   }});
   try {
     await db.runTransaction(async (tx) => {
-      const [nombreActual, limiteActual] = await Promise.all([tx.get(nameRef), tx.get(limitRef)]);
-      if (nombreActual.exists) fail('already-exists', 'Este nombre ya esta registrado. Consulta con RH.');
+      const [reservaNombre, limiteActual] = await Promise.all([leerReservaNombreEventual(tx, nombreNormalizado, personRef.id), tx.get(limitRef)]);
+      if (reservaNombre.ocupado) fail('already-exists', 'Este nombre ya esta registrado. Consulta con RH.');
       const actual = Number(limiteActual.data()?.conteo || 0);
       if (actual >= 60) fail('resource-exhausted', 'Demasiados registros desde este dispositivo. Consulta a RH.');
-      tx.create(nameRef, { empleadoId: personRef.id, nombreNormalizado, creadoEn: now });
+      tx.set(reservaNombre.ref, { empleadoId: personRef.id, nombreNormalizado, creadoEn: now });
       tx.set(limitRef, { fecha, conteo: actual + 1, actualizadoEn: now }, { merge: true });
       tx.create(personRef, {
-        ...fields, propiedadId: ids[0], puestoNombre: puestoSnap.data()?.nombre || '',
+        ...fields, nombreNormalizado, propiedadId: ids[0], puestoNombre: puestoSnap.data()?.nombre || '',
         tarifaBase: Number(puestoSnap.data()?.tarifaHora || 0),
         encargadoNombre, grupoNombre: '', fotoRostroPath,
         requiereCotejoVisual: true, origenRegistro: 'autorregistro_publico',
@@ -1461,6 +1552,10 @@ export const eventualConsultarSolicitudPublica = publicEndpoint(async (req) => {
   const snap = await db.doc(`solicitudesEventuales/${solicitudId}`).get();
   if (!snap.exists || snap.data()?.consultaHash !== hash(consultaToken)) fail('not-found', 'Solicitud no encontrada.');
   const d = snap.data();
+  if (d.estado === 'aprobada' && idValido(d.empleadoId)) {
+    const person = await db.doc(`asistenciaPersonal/${d.empleadoId}`).get();
+    if (!person.exists || person.data()?.eliminado === true) fail('not-found', 'Registro no disponible. Consulta con RH.');
+  }
   const fotoRostro = d.estado === 'aprobada' ? await fotoEventualComoDataUrl(d.fotoRostroPath) : '';
   return {
     fotoRostro,
@@ -1543,9 +1638,11 @@ export const eventualResolverSolicitud = endpoint(async (req) => {
       : Promise.resolve({ docs: [] }),
   ]);
   if (!puestoSnap.exists || puestoSnap.data()?.activo !== true) fail('failed-precondition', 'El puesto ya no esta activo.');
-  const nombreNormalizado = normalizarClave(solicitud.nombre);
-  const duplicado = samePhoneSnap.docs.find((doc) => doc.data()?.tipo === 'eventual' && normalizarClave(doc.data()?.nombre) === nombreNormalizado);
-  if (duplicado) fail('already-exists', 'Ya existe un eventual con el mismo nombre y telefono. Revisa Personal antes de aprobar.');
+  const nombreNormalizado = normalizarNombreEventual(solicitud.nombre);
+  const duplicado = samePhoneSnap.docs.find(doc => doc.data()?.tipo === 'eventual' && normalizarNombreEventual(doc.data()?.nombre) === nombreNormalizado);
+  if (duplicado || (await buscarEventualesPorNombre(nombreNormalizado)).length) {
+    fail('already-exists', 'Este nombre ya esta registrado. Busca y vincula la ficha existente en Personal.');
+  }
 
   const clave = codigoPersonal('eventual');
   const personRef = db.collection('asistenciaPersonal').doc();
@@ -1563,7 +1660,7 @@ export const eventualResolverSolicitud = endpoint(async (req) => {
     propiedadesPermitidas: propiedadesAprobadas,
   });
   const personData = {
-    ...fields,
+    ...fields, nombreNormalizado,
     propiedadId: propiedadesAprobadas[0],
     puestoNombre: puestoSnap.data()?.nombre || '',
     tarifaBase: Number(puestoSnap.data()?.tarifaHora || 0),
@@ -1579,7 +1676,10 @@ export const eventualResolverSolicitud = endpoint(async (req) => {
 
   await db.runTransaction(async (tx) => {
     const current = await tx.get(ref);
+    const reservaNombre = await leerReservaNombreEventual(tx, nombreNormalizado, personRef.id);
     if (!current.exists || current.data()?.estado !== 'pendiente') fail('failed-precondition', 'La solicitud ya fue atendida.');
+    if (reservaNombre.ocupado) fail('already-exists', 'Este nombre ya esta registrado. Busca la ficha existente.');
+    tx.set(reservaNombre.ref, { empleadoId: personRef.id, nombreNormalizado, creadoEn: now });
     tx.create(personRef, personData);
     tx.create(claveRef, { empleadoId: personRef.id, clave, tipo: 'eventual', creadoEn: now, actualizadoEn: now });
     tx.set(ref, {
@@ -1617,20 +1717,38 @@ export const asistenciaListarPersonal = endpoint(async (req) => {
     fail('permission-denied', 'No tienes acceso a esa propiedad.');
   }
 
+  const catalogoCompleto = req.data?.catalogoCompleto === true;
+  if (catalogoCompleto && (!['eventual', 'practicante'].includes(tipo) ||
+      (actor.rol !== 'administrador' && !tienePermiso(actor, PERMISOS.ADMINISTRAR_PERSONAL)))) {
+    fail('permission-denied', 'No puedes consultar el catalogo completo de personal.');
+  }
+  // En Personal se carga una vez el catalogo autorizado completo para buscar y paginar sin truncar.
+  // Los consumidores de reportes y otras vistas conservan el contrato anterior.
   // Consultas acotadas: evitamos descargar hasta 1500 documentos para filtrarlos
   // completamente en memoria. El segundo query conserva compatibilidad con fichas
   // antiguas que solo tengan propiedadId y no propiedadesPermitidas.
   let primary = db.collection('asistenciaPersonal');
   if (tipo) primary = primary.where('tipo', '==', tipo);
   if (propiedadId) primary = primary.where('propiedadesPermitidas', 'array-contains', propiedadId);
-  primary = primary.orderBy('nombre').limit(600);
+  primary = primary.orderBy('nombre');
+  if (!catalogoCompleto) primary = primary.limit(600);
 
-  const requests = [primary.get()];
+  let requests;
+  const actorIds = Array.isArray(actor.propiedadesPermitidas) && actor.propiedadesPermitidas.length
+    ? actor.propiedadesPermitidas : actor.propiedadId ? [actor.propiedadId] : [];
+  if (catalogoCompleto && !propiedadId && actor.rol !== 'administrador' && !actorIds.includes('*')) {
+    // Existing composite indexes support both current and legacy property fields.
+    requests = [...new Set(actorIds.filter(idValido))].flatMap(id => [
+      db.collection('asistenciaPersonal').where('tipo', '==', tipo).where('propiedadesPermitidas', 'array-contains', id).orderBy('nombre').get(),
+      db.collection('asistenciaPersonal').where('tipo', '==', tipo).where('propiedadId', '==', id).orderBy('nombre').get(),
+    ]);
+  } else requests = [primary.get()];
 
   if (propiedadId) {
     let legacy = db.collection('asistenciaPersonal').where('propiedadId', '==', propiedadId);
     if (tipo) legacy = legacy.where('tipo', '==', tipo);
-    requests.push(legacy.orderBy('nombre').limit(250).get());
+    legacy = legacy.orderBy('nombre');
+    requests.push((catalogoCompleto ? legacy : legacy.limit(250)).get());
   }
 
   const snapshots = await Promise.all(requests);
@@ -1648,10 +1766,22 @@ export const asistenciaListarPersonal = endpoint(async (req) => {
         ? item.propiedadesPermitidas
         : item.propiedadId ? [item.propiedadId] : [];
       const visible = actor.rol === 'administrador' || propiedades.some((id) => puedeVerPropiedad(actor, id));
-      return visible && (!propiedadId || propiedades.includes(propiedadId));
+      const permisoFila = item.tipo === 'eventual' ? PERMISOS.REPORTES_EVENTUALES
+        : item.tipo === 'practicante' ? PERMISOS.REPORTES_PRACTICANTES
+        : item.tipo === 'personal_mexico' ? PERMISOS.REPORTES_MEXICO : '';
+      const tipoVisible = !tienePermisosFlexibles(actor) || actor.rol === 'administrador'
+        || (['eventual', 'practicante'].includes(item.tipo) && tienePermiso(actor, PERMISOS.ADMINISTRAR_PERSONAL))
+        || (permisoFila && tienePermiso(actor, permisoFila));
+      return tipoVisible && visible && (!propiedadId || propiedades.includes(propiedadId))
+        && (!catalogoCompleto || item.eliminado !== true || actor.rol === 'administrador');
     })
     .sort((a, b) => String(a.nombre || '').localeCompare(String(b.nombre || ''), 'es'));
 
+  if (catalogoCompleto) {
+    const props = await db.collection('propiedades').get();
+    const nombres = new Map(props.docs.map(d => [d.id, d.data()?.nombre || d.id]));
+    return { rows: rows.map(item => ({ ...item, propiedadesNombres: propiedadesFichaPersonal(item).map(id => nombres.get(id) || id) })) };
+  }
   return { rows };
 });
 
@@ -1663,8 +1793,8 @@ export const asistenciaGuardarPersonal = endpoint(async (req) => {
   if (!['eventual', 'practicante', 'personal_mexico'].includes(tipo)) {
     fail('invalid-argument', 'Tipo de personal no permitido.');
   }
-  if (actor.rol === 'rh' && !['eventual', 'practicante'].includes(tipo)) {
-    fail('permission-denied', 'RH solo puede administrar eventuales y practicantes.');
+  if (actor.rol !== 'administrador' && !['eventual', 'practicante'].includes(tipo)) {
+    fail('permission-denied', 'Este permiso solo permite administrar eventuales y practicantes.');
   }
 
   let oldSnap = null;
@@ -1673,6 +1803,13 @@ export const asistenciaGuardarPersonal = endpoint(async (req) => {
     oldSnap = await db.doc(`asistenciaPersonal/${empleadoId}`).get();
     if (!oldSnap.exists) fail('not-found', 'La persona ya no existe. Actualiza.');
     if (oldSnap.data().tipo !== tipo) fail('failed-precondition', 'No se puede cambiar el tipo de personal.');
+    if (tipo === 'eventual') {
+      if (oldSnap.data().eliminado === true) fail('failed-precondition', 'La ficha esta eliminada. Un administrador debe restaurarla primero.');
+      if (actor.rol !== 'administrador' && (!propiedadesFichaPersonal(oldSnap.data()).length ||
+          !propiedadesFichaPersonal(oldSnap.data()).every(id => puedeVerPropiedad(actor, id)))) {
+        fail('permission-denied', 'La ficha pertenece tambien a otra propiedad. Solo un administrador o RH con acceso a todas puede editar sus datos generales. Usa Vincular existente.');
+      }
+    }
   }
 
   let propiedades;
@@ -1718,7 +1855,9 @@ export const asistenciaGuardarPersonal = endpoint(async (req) => {
         fail('permission-denied', 'No tienes acceso a una de las propiedades seleccionadas.');
       }
     }
-    await validarPropiedadesActivas(propiedades);
+    // A legacy inactive property can be preserved on an existing Eventual; new links must be active.
+    const prev = tipo === 'eventual' && oldSnap ? propiedadesFichaPersonal(oldSnap.data()) : [];
+    await validarPropiedadesActivas(propiedades.filter(id => !prev.includes(id)));
 
     const mexicoConfig = await db.doc('configuracionAsistencia/mexico').get();
     if (propiedades.includes(mexicoConfig.data()?.propiedadId)) {
@@ -1737,7 +1876,15 @@ export const asistenciaGuardarPersonal = endpoint(async (req) => {
   }
 
   let enriched = { ...fields };
+  let nombreNormalizado = '';
+  let nombreAnterior = '';
   if (fields.tipo === 'eventual') {
+    nombreNormalizado = normalizarNombreEventual(fields.nombre);
+    nombreAnterior = oldSnap ? normalizarNombreEventual(oldSnap.data().nombre) : '';
+    if (!empleadoId || nombreNormalizado !== nombreAnterior) {
+      const matches = await buscarEventualesPorNombre(nombreNormalizado);
+      if (matches.some(d => d.id !== empleadoId)) fail('already-exists', 'Este nombre ya esta registrado en el grupo. Busca y vincula la ficha existente; no crees otro QR.');
+    }
     if (!idValido(fields.puestoId)) fail('invalid-argument', 'Selecciona un puesto valido.');
     const puesto = await db.doc(`puestos/${fields.puestoId}`).get();
     if (!puesto.exists || puesto.data().activo !== true) {
@@ -1745,7 +1892,7 @@ export const asistenciaGuardarPersonal = endpoint(async (req) => {
     }
     const data = puesto.data();
     enriched = {
-      ...enriched,
+      ...enriched, nombreNormalizado,
       puestoNombre: data.nombre,
       tarifaBase: Number(data.tarifaHora || 0),
       ...datosExtraEventual(req.data),
@@ -1767,6 +1914,32 @@ export const asistenciaGuardarPersonal = endpoint(async (req) => {
     ]);
 
     if (!empleadoId && old.exists) fail('already-exists', 'El registro ya existe.');
+    let reservaNombre = null;
+    let reservaAnterior = null;
+    if (tipo === 'eventual') {
+      const fresh = comprobarAdminPersonalActual(await tx.get(db.doc(`usuarios/${actor.id}`)));
+      if (propiedades.some(id => !puedeVerPropiedad(fresh, id))) fail('permission-denied', 'Tus permisos cambiaron.');
+      if (empleadoId) {
+        const current = old.data();
+        if (!old.exists || current?.tipo !== tipo || current?.eliminado === true || current?.clave !== clave || normalizarNombreEventual(current?.nombre) !== nombreAnterior) {
+          fail('failed-precondition', 'La ficha cambio. Actualiza el catalogo antes de editar.');
+        }
+        const ids = propiedadesFichaPersonal(current);
+        if (fresh.rol !== 'administrador' && (!ids.length || !ids.every(id => puedeVerPropiedad(fresh, id)))) fail('permission-denied', 'La ficha es compartida con otra propiedad. Usa Vincular existente.');
+        // Check the properties observed by the form, not just the ones at the beginning of this request.
+        const expected = Array.isArray(req.data?.propiedadesOriginales) ? req.data.propiedadesOriginales : null;
+        const original = propiedadesFichaPersonal(oldSnap.data());
+        const sameIds = (a,b) => JSON.stringify([...new Set(a)].sort()) === JSON.stringify([...new Set(b)].sort());
+        if (!sameIds(ids, original) || (expected && !sameIds(ids, expected)) || (!expected && ids.some(id => !propiedades.includes(id)))) fail('failed-precondition', 'Las propiedades de la ficha cambiaron o faltan datos del formulario. Vuelve a abrirla antes de editar.');
+      }
+      reservaNombre = await leerReservaNombreEventual(tx, nombreNormalizado, ref.id);
+      if (reservaNombre.ocupado && (!empleadoId || nombreAnterior !== nombreNormalizado)) fail('already-exists', 'Este nombre ya esta registrado. Usa la ficha existente.');
+      if (nombreAnterior && nombreAnterior !== nombreNormalizado) {
+        const previous = db.doc(`asistenciaNombresEventuales/${hash(nombreAnterior)}`);
+        const snapshot = await tx.get(previous);
+        if (snapshot.data()?.empleadoId === ref.id) reservaAnterior = previous;
+      }
+    }
     if (keyOld.exists && keyOld.data()?.empleadoId !== ref.id) {
       fail('already-exists', 'El identificador ya esta asignado. Reintenta el alta.');
     }
@@ -1776,6 +1949,8 @@ export const asistenciaGuardarPersonal = endpoint(async (req) => {
     }
 
     const now = Timestamp.now();
+    if (reservaNombre && !reservaNombre.ocupado) tx.set(reservaNombre.ref, { empleadoId: ref.id, nombreNormalizado, actualizadoEn: now }, { merge: true });
+    if (reservaAnterior) tx.delete(reservaAnterior);
 
     tx.set(ref, {
       ...enriched,
@@ -1813,6 +1988,95 @@ export const asistenciaGuardarPersonal = endpoint(async (req) => {
   };
 });
 
+// Consulta puntual transversal para RH; no permite listar fichas de otros hoteles.
+export const asistenciaBuscarEventualExistente = endpoint(async req => {
+  await administradorOPersonal(req.auth.uid);
+  const nombre = textoLimitado(req.data?.nombre, 160, true, 'Nombre');
+  const normalized = normalizarNombreEventual(nombre);
+  if (normalized.length < 3) fail('invalid-argument', 'Escribe el nombre completo.');
+  const docs = await buscarEventualesPorNombre(normalized);
+  const ids = [...new Set(docs.flatMap(d => propiedadesFichaPersonal(d.data())))];
+  const properties = await Promise.all(ids.filter(idValido).map(id => db.doc(`propiedades/${id}`).get()));
+  const names = new Map(properties.filter(d => d.exists).map(d => [d.id, d.data()?.nombre || d.id]));
+  return { rows: docs.slice(0, 20).map(d => {
+    const data = d.data();
+    const phone = String(data.telefono || '').replace(/\D/g, '');
+    return { id: d.id, nombre: data.nombre, puestoNombre: data.puestoNombre || '',
+      propiedades: propiedadesFichaPersonal(data).map(id => ({ id, nombre: names.get(id) || id })),
+      telefonoTerminacion: phone.length >= 4 ? phone.slice(-4) : '',
+      activo: data.activo === true && data.eliminado !== true, eliminado: data.eliminado === true };
+  }), total: docs.length };
+});
+
+// Vinculacion aditiva: RH no edita la ficha de otro hotel ni elimina propiedades existentes.
+export const asistenciaVincularEventualPropiedades = endpoint(async req => {
+  const actor = await administradorOPersonal(req.auth.uid);
+  const empleadoId = String(req.data?.empleadoId || '');
+  const normalized = normalizarNombreEventual(textoLimitado(req.data?.nombre, 160, true, 'Nombre'));
+  const ids = propiedadesPermitidasValidas(req.data?.propiedadesPermitidas);
+  if (!idValido(empleadoId) || !ids || ids.includes('*') || req.data?.confirmaIdentidad !== true) fail('invalid-argument', 'Selecciona propiedades y confirma la identidad del eventual.');
+  const ref = db.doc(`asistenciaPersonal/${empleadoId}`);
+  const audit = db.collection('asistenciaAuditoria').doc();
+  return db.runTransaction(async tx => {
+    const [person, freshSnap, mexico, ...properties] = await Promise.all([
+      tx.get(ref), tx.get(db.doc(`usuarios/${actor.id}`)), tx.get(db.doc('configuracionAsistencia/mexico')),
+      ...ids.map(id => tx.get(db.doc(`propiedades/${id}`))),
+    ]);
+    const fresh = comprobarAdminPersonalActual(freshSnap);
+    const data = person.data();
+    if (!person.exists || data?.tipo !== 'eventual' || normalizarNombreEventual(data.nombre) !== normalized) fail('not-found', 'El eventual cambio. Vuelve a buscarlo por su nombre completo.');
+    if (data.activo !== true || data.eliminado === true) fail('failed-precondition', 'El eventual no esta activo. Solicita revision a Administracion.');
+    for (let i=0; i<ids.length; i++) {
+      const id = ids[i], prop = properties[i];
+      if (!puedeVerPropiedad(fresh, id)) fail('permission-denied', 'No tienes permiso para vincular esa propiedad.');
+      if (!prop.exists || prop.data()?.activo !== true || id === mexico.data()?.propiedadId || normalizarClave(`${prop.data()?.codigo || ''} ${prop.data()?.nombre || ''}`).includes('MEXICO')) fail('failed-precondition', 'Selecciona propiedades operativas activas.');
+    }
+    const previous = propiedadesFichaPersonal(data);
+    const next = [...new Set([...previous, ...ids])];
+    if (next.length > 100) fail('failed-precondition', 'Demasiadas propiedades en la ficha.');
+    const agregadas = next.filter(id => !previous.includes(id));
+    if (!agregadas.length) return { ok: true, empleadoId, agregadas: [] };
+    const reservaNombre = await leerReservaNombreEventual(tx, normalized, empleadoId);
+    const now = Timestamp.now();
+    if (!reservaNombre.ocupado) tx.set(reservaNombre.ref, { empleadoId, nombreNormalizado: normalized, actualizadoEn: now }, { merge: true });
+    tx.set(ref, { nombreNormalizado: normalized, propiedadesPermitidas: next, propiedadId: data.propiedadId || next[0], actualizadoEn: now, actualizadoPor: actor.id }, { merge: true });
+    tx.create(audit, { accion: 'vincular_propiedades_eventual', empleadoId, propiedadesAntes: previous, propiedadesDespues: next, propiedadesAgregadas: agregadas, realizadoPor: actor.id, creadoEn: now });
+    return { ok: true, empleadoId, agregadas };
+  });
+});
+
+// Eliminacion logica: historial de asistencia, recibos, foto y QR reservado quedan intactos.
+export const asistenciaEliminarEventual = endpoint(async req => {
+  const actor = await administrador(req.auth.uid);
+  const empleadoId = String(req.data?.empleadoId || '');
+  const accion = req.data?.accion === 'restaurar' ? 'restaurar' : 'eliminar';
+  if (!idValido(empleadoId)) fail('invalid-argument', 'Eventual no valido.');
+  const ref = db.doc(`asistenciaPersonal/${empleadoId}`);
+  const audit = db.collection('asistenciaAuditoria').doc();
+  return db.runTransaction(async tx => {
+    const [person, fresh, state] = await Promise.all([tx.get(ref), tx.get(db.doc(`usuarios/${actor.id}`)), tx.get(db.doc(`asistenciaEstado/${empleadoId}`))]);
+    if (fresh.data()?.activo !== true || fresh.data()?.rol !== 'administrador') fail('permission-denied', 'Solo Administracion puede eliminar o restaurar eventuales.');
+    const data = person.data();
+    if (!person.exists || data?.tipo !== 'eventual') fail('not-found', 'Eventual no encontrado.');
+    if (data.activo !== false) fail('failed-precondition', 'Primero desactiva al eventual.');
+    if (accion === 'restaurar' && data.eliminado !== true) return { ok: true };
+    if (accion === 'eliminar' && data.eliminado === true) return { ok: true };
+    if (accion === 'eliminar') {
+      if (state.data()?.jornadaAbiertaId) fail('failed-precondition', 'Tiene una jornada abierta o pendiente. Resuelvela antes de eliminar.');
+      const jornadas = await tx.get(db.collection('asistenciaJornadas').where('empleadoId', '==', empleadoId));
+      if (jornadas.docs.some(d => ['abierta', 'salida_pendiente'].includes(d.data()?.estado))) fail('failed-precondition', 'Tiene una jornada abierta o pendiente. Resuelvela antes de eliminar.');
+      const programacion = await tx.get(db.collection('programacionPersonal').where('empleadoId', '==', empleadoId));
+      const hoy = fechaEnZona(new Date(), 'America/Mexico_City');
+      if (programacion.docs.some(d => d.data()?.activo !== false && d.data()?.fecha >= hoy && !d.data()?.jornadaId)) fail('failed-precondition', 'Tiene turnos programados vigentes. Retiralos de Planeacion antes de eliminar.');
+    }
+    const now = Timestamp.now();
+    tx.set(ref, { eliminado: accion === 'eliminar', activo: false, actualizadoEn: now, actualizadoPor: actor.id,
+      ...(accion === 'eliminar' ? { eliminadoEn: now, eliminadoPor: actor.id } : { restauradoEn: now, restauradoPor: actor.id }) }, { merge: true });
+    tx.create(audit, { accion: accion === 'eliminar' ? 'eliminar_eventual_catalogo' : 'restaurar_eventual_catalogo', empleadoId, realizadoPor: actor.id, creadoEn: now });
+    return { ok: true };
+  });
+});
+
 export const asistenciaConsultarEmpleado = endpoint(async (req) => {
   const p = await perfil(req.auth.uid);
   if (!puedeRegistrarAsistencia(p)) {
@@ -1820,6 +2084,7 @@ export const asistenciaConsultarEmpleado = endpoint(async (req) => {
   }
 
   const propiedad = await autorizarPropiedad(p, req.data?.propiedadId);
+  const filtroCelular = await validarPropiedadDispositivo(req.data?.dispositivoId, propiedad.id);
   const clave = normalizarClave(req.data?.clave);
 
   if (!/^[A-Z0-9_-]{1,64}$/.test(clave)) {
@@ -1864,6 +2129,7 @@ export const asistenciaConsultarEmpleado = endpoint(async (req) => {
   }
 
   const e = emp.data();
+  if (e.eliminado === true) fail('not-found', 'Este eventual ya no esta disponible.');
 
   if (!personalPuedeOperarEnPropiedad(e, propiedad.id)) {
     fail('permission-denied', 'La persona no esta asignada a esta propiedad.');
@@ -1906,6 +2172,14 @@ export const asistenciaConsultarEmpleado = endpoint(async (req) => {
   let turnoPendiente = null;
 
   if (openId) {
+    if (filtroCelular.activo) {
+      const abierta = await db.doc(`asistenciaJornadas/${openId}`).get();
+      const propiedadAnterior = abierta.data()?.propiedadId;
+      if (abierta.exists && propiedadAnterior &&
+          (!filtroCelular.propiedadesIds.includes(propiedadAnterior) || !puedeVerPropiedad(p, propiedadAnterior))) {
+        fail('failed-precondition', 'La persona tiene una jornada en otra propiedad. Solicita revision de RH antes de registrar aqui.');
+      }
+    }
     const limites = await limitesAsistencia();
     const revision = await revisarJornadaVencida({
       empleadoId,
@@ -2101,6 +2375,7 @@ export const asistenciaRegistrarMovimiento = endpoint(async (req) => {
 
   const prior = await movRef.get();
   if (prior.exists) return validateExisting(prior);
+  await validarPropiedadDispositivo(req.data?.dispositivoId, propiedadId);
 
   const requiereFoto = tipoRequiereFoto(property, tipo);
   if (requiereFoto && fotoPath !== expectedPath) {
@@ -2186,13 +2461,14 @@ export const asistenciaRegistrarMovimiento = endpoint(async (req) => {
     }
 
     if (existing.exists) return validateExisting(existing);
+    await validarPropiedadDispositivo(req.data?.dispositivoId, propiedadId, ref => tx.get(ref));
 
     const emp = empSnap.data();
     if (emp?.requiereCotejoVisual && cotejoFotoConfirmado !== true) {
       fail('failed-precondition', 'Debes confirmar el cotejo visual de la fotografia del eventual.');
     }
 
-    if (!empSnap.exists || !personalPuedeOperarEnPropiedad(emp, propiedadId)) {
+    if (!empSnap.exists || emp?.eliminado === true || !personalPuedeOperarEnPropiedad(emp, propiedadId)) {
       fail('not-found', 'Empleado no encontrado en esta propiedad.');
     }
 
@@ -2277,6 +2553,7 @@ export const asistenciaRegistrarMovimiento = endpoint(async (req) => {
       tipo,
       registradoPor: uid,
       registradoPorNombre: fresh.nombre || '',
+      ...(req.data?.dispositivoId !== undefined ? { dispositivoId: req.data.dispositivoId } : {}),
       registradaEn: now,
       capturadaEnCliente:
         typeof capturadaEnCliente === 'string'
@@ -2445,6 +2722,7 @@ export const asistenciaReabrirJornadaReciente = endpoint(async (req) => {
       };
     }
 
+    await validarPropiedadDispositivo(req.data?.dispositivoId, propiedadId, ref => tx.get(ref));
     if (!empSnap.exists) fail('not-found', 'Empleado no encontrado.');
     const emp = empSnap.data();
     if (!['eventual', 'practicante'].includes(emp.tipo)) {
@@ -2492,6 +2770,7 @@ export const asistenciaReabrirJornadaReciente = endpoint(async (req) => {
       tipo: 'reapertura',
       registradoPor: uid,
       registradoPorNombre: fresh.nombre || '',
+      ...(req.data?.dispositivoId !== undefined ? { dispositivoId: req.data.dispositivoId } : {}),
       registradaEn: now,
       fotoPath: null,
       fotoRequerida: false,
@@ -2561,6 +2840,7 @@ export const asistenciaListarTurnosPendientes = endpoint(async (req) => {
   }
 
   const propiedad = await autorizarPropiedad(p, req.data?.propiedadId);
+  await validarPropiedadDispositivo(req.data?.dispositivoId, propiedad.id);
   const snap = await db.collection('asistenciaJornadas')
     .where('propiedadId', '==', propiedad.id)
     .where('estado', '==', 'salida_pendiente')
@@ -2641,6 +2921,7 @@ export const asistenciaResolverTurnoPendiente = endpoint(async (req) => {
       };
     }
 
+    const filtroCelular = await validarPropiedadDispositivo(req.data?.dispositivoId, propiedadId, ref => tx.get(ref));
     if (!empSnap.exists) fail('not-found', 'Empleado no encontrado.');
     const emp = empSnap.data();
     if (emp.tipo === 'eventual') fail('failed-precondition','Actualiza la APK: envia el turno a revision y registra la nueva entrada con el flujo normal de fotografia.');
@@ -2653,6 +2934,9 @@ export const asistenciaResolverTurnoPendiente = endpoint(async (req) => {
 
     if (!oldSnap.exists) fail('failed-precondition', 'El turno anterior ya no existe. Actualiza la consulta.');
     const old = oldSnap.data();
+    if (filtroCelular.activo && (!filtroCelular.propiedadesIds.includes(old.propiedadId) || !puedeVerPropiedad(fresh, old.propiedadId))) {
+      fail('permission-denied', 'La jornada anterior pertenece a una propiedad no habilitada para este celular. Solicita revision de RH.');
+    }
     const state = stateSnap.data() || {};
     if (!emp.activo || old.empleadoId!==empleadoId) fail('failed-precondition','Persona inactiva o jornada incorrecta.');
     if (state.jornadaAbiertaId !== jornadaPendienteId || old.salidaEn) {
@@ -2726,6 +3010,7 @@ export const asistenciaResolverTurnoPendiente = endpoint(async (req) => {
       tipo: 'entrada',
       registradoPor: uid,
       registradoPorNombre: fresh.nombre || '',
+      ...(req.data?.dispositivoId !== undefined ? { dispositivoId: req.data.dispositivoId } : {}),
       registradaEn: now,
       capturadaEnCliente: null,
       fotoPath: null,
@@ -3059,15 +3344,11 @@ export const planeacionGuardarNecesidadesVariosDias = endpoint(async req => {
 });
 
 function requisicionPuedeSolicitar(actor) {
-  return actor?.rol === 'administrador'
-    || tienePermiso(actor, PERMISOS.SOLICITAR_PERSONAL)
-    || tienePermiso(actor, PERMISOS.AUTORIZAR_REQUISICIONES_PERSONAL);
+  return puedeSolicitarRequisicion(actor);
 }
 
 function requisicionPuedeAutorizar(actor) {
-  return actor?.rol === 'administrador'
-    || tienePermiso(actor, PERMISOS.AUTORIZAR_REQUISICIONES_PERSONAL)
-    || (actor?.rol === 'rh' && tienePermiso(actor, PERMISOS.PLANEACION_PERSONAL));
+  return puedeAutorizarRequisicion(actor);
 }
 
 function fechasPeriodoRequisicion(desde, hasta) {
@@ -3108,12 +3389,16 @@ function requisicionPlain(docSnap) {
   for (const key of ['autorizadoEn', 'rechazadoEn']) {
     if (row[key]?.toDate) row[key] = row[key].toDate().toISOString();
   }
+  if (row.respaldoFirma) {
+    const { nombre, mime, bytes } = row.respaldoFirma;
+    row.respaldoFirma = { nombre, mime, bytes };
+  }
   return row;
 }
 
 export const requisicionesCatalogos = endpoint(async (req) => {
   const actor = await perfil(req.auth.uid);
-  if (!requisicionPuedeSolicitar(actor)) {
+  if (!puedeConsultarRequisiciones(actor)) {
     fail('permission-denied', 'Esta cuenta no puede solicitar personal.');
   }
   const [propertiesSnap, puestosSnap, horariosSnap] = await Promise.all([
@@ -3136,7 +3421,7 @@ export const requisicionesCatalogos = endpoint(async (req) => {
 
 export const requisicionesListar = endpoint(async (req) => {
   const actor = await perfil(req.auth.uid);
-  if (!requisicionPuedeSolicitar(actor)) {
+  if (!puedeConsultarRequisiciones(actor)) {
     fail('permission-denied', 'Esta cuenta no puede consultar requisiciones de personal.');
   }
   const puedeAutorizar = requisicionPuedeAutorizar(actor);
@@ -3338,8 +3623,28 @@ export const requisicionesAutorizar = endpoint(async (req) => {
   await autorizarPropiedad(actor, current.propiedadId);
   if (current.estado === 'autorizada') return { ok: true, repetido: true, necesidadesIds: current.necesidadesIds || [] };
   if (current.estado !== 'pendiente_autorizacion') fail('failed-precondition', 'La requisicion ya fue atendida.');
-  const partidas = partidasGuardadasRequisicion(current);
-  if (!partidas.length || partidas.length > 40) fail('failed-precondition', 'La requisicion no contiene necesidades validas.');
+  const originales = partidasGuardadasRequisicion(current);
+  if (!originales.length || originales.length > 40) fail('failed-precondition', 'La requisicion no contiene necesidades validas.');
+  const cantidades = req.data?.cantidadesAutorizadas;
+  if (!Array.isArray(cantidades) || cantidades.length !== originales.length) fail('invalid-argument', 'Confirma la cantidad autorizada de cada necesidad.');
+  const revisadas = originales.map((row, index) => {
+    const solicitada = Number(row.cantidadPersonas || 0);
+    const cantidad = cantidades[index];
+    if (!Number.isInteger(solicitada) || solicitada < 1 || solicitada > 100 || !Number.isInteger(cantidad) || cantidad < 0 || cantidad > solicitada) fail('invalid-argument', `Revisa la cantidad autorizada del renglon ${index + 1}. No puede superar la solicitada.`);
+    return { ...row, cantidadPersonas: cantidad, cantidadSolicitada: solicitada };
+  });
+  const partidas = revisadas.filter((row) => row.cantidadPersonas > 0);
+  if (!partidas.length) fail('invalid-argument', 'Autoriza al menos una persona o rechaza la requisicion.');
+  const reducida = revisadas.some((row) => row.cantidadPersonas !== row.cantidadSolicitada);
+  const motivoAjuste = textoLimitado(req.data?.motivoAjuste, 500, reducida, 'Motivo del ajuste');
+  if (req.data?.confirmoPapeletaFirmada !== true) fail('invalid-argument', 'Confirma que la papeleta firmada coincide con la autorizacion.');
+  const documento = req.data?.respaldoFirma;
+  if (!documento || typeof documento.contenido !== 'string' || documento.contenido.length > Math.ceil(MAX_RESPALDO_BYTES / 3) * 4 + 8 || !/^[A-Za-z0-9+/]+={0,2}$/.test(documento.contenido)) fail('invalid-argument', 'Adjunta la papeleta firmada en PDF, JPG o PNG hasta 4 MB.');
+  const bytes = Buffer.from(documento.contenido, 'base64');
+  const mime = tipoRespaldo(bytes);
+  if (!mime || bytes.length === 0 || bytes.length > MAX_RESPALDO_BYTES) fail('invalid-argument', 'Papeleta firmada no valida. Usa PDF, JPG o PNG hasta 4 MB.');
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const nombre = String(documento.nombre || 'papeleta_firmada').replace(/[\r\n/\\]/g, '_').slice(0, 120);
 
   const agregados = new Map();
   for (const partida of partidas) {
@@ -3367,6 +3672,18 @@ export const requisicionesAutorizar = endpoint(async (req) => {
   const puestoIds = [...new Set(partidas.map((item) => item.puestoId))];
   const horarioIds = [...new Set(partidas.map((item) => item.horarioId))];
   const auditRef = db.collection('auditoria').doc();
+  // La papeleta se conserva privada y sin token de descarga. El hash permite reintentos sin sobreescribir evidencia.
+  const path = `requisicionesRespaldos/${current.propiedadId}/${requisicionId}/${actor.id}/${digest}`;
+  const file = getStorage().bucket().file(path);
+  try {
+    await file.save(bytes, { resumable: false, preconditionOpts: { ifGenerationMatch: 0 }, metadata: { contentType: mime, cacheControl: 'private, no-store', metadata: { requisicionId, por: actor.id, sha256: digest } } });
+  } catch (error) {
+    if (Number(error.code) !== 412) throw error;
+    const [metadata] = await file.getMetadata();
+    if (metadata.metadata?.sha256 !== digest || metadata.metadata?.por !== actor.id || metadata.metadata?.requisicionId !== requisicionId) fail('already-exists', 'El documento existente no coincide con esta requisicion.');
+  }
+  const [metadata] = await file.getMetadata();
+  const respaldoFirma = { path, nombre, mime, bytes: bytes.length, sha256: digest, generation: String(metadata.generation || '') };
 
   return db.runTransaction(async (tx) => {
     const readRefs = [
@@ -3392,6 +3709,7 @@ export const requisicionesAutorizar = endpoint(async (req) => {
     const requisicion = freshReq.data();
     if (requisicion.estado === 'autorizada') return { ok: true, repetido: true, necesidadesIds: requisicion.necesidadesIds || [] };
     if (requisicion.estado !== 'pendiente_autorizacion') fail('failed-precondition', 'La requisicion ya fue atendida.');
+    if (requisicion.propiedadId !== current.propiedadId || JSON.stringify(partidasGuardadasRequisicion(requisicion)) !== JSON.stringify(originales)) fail('failed-precondition', 'La requisicion cambio. Actualiza y revisa nuevamente.');
     if (!propertySnap.exists || propertySnap.data()?.activo !== true) fail('failed-precondition', 'La propiedad ya no esta activa.');
 
     const horariosMap = new Map();
@@ -3451,9 +3769,16 @@ export const requisicionesAutorizar = endpoint(async (req) => {
     });
 
     const targetIds = targets.map((item) => item.id);
-    const turnosPersonaSolicitados = partidas.reduce((sum, item) => sum + Number(item.cantidadPersonas || 0) * fechasPartidaRequisicion(item).length, 0);
+    const turnosPersonaAutorizados = partidas.reduce((sum, item) => sum + Number(item.cantidadPersonas || 0) * fechasPartidaRequisicion(item).length, 0);
+    const turnosPersonaSolicitados = originales.reduce((sum, item) => sum + Number(item.cantidadPersonas || 0) * fechasPartidaRequisicion(item).length, 0);
     tx.set(reqRef, {
       estado: 'autorizada',
+      partidasAutorizadas: partidas,
+      cantidadesAutorizadas: cantidades,
+      turnosPersonaAutorizados,
+      motivoAjuste,
+      confirmoPapeletaFirmada: true,
+      respaldoFirma,
       autorizadoPor: actor.id,
       autorizadoPorNombre: fresh.nombre || fresh.correo || 'Autorizador',
       autorizadoEn: now,
@@ -3469,10 +3794,15 @@ export const requisicionesAutorizar = endpoint(async (req) => {
       necesidadesIds: targetIds,
       partidas: partidas.length,
       turnosPersonaSolicitados,
+      turnosPersonaAutorizados,
+      cantidadesAutorizadas: cantidades,
+      motivoAjuste,
+      confirmoPapeletaFirmada: true,
+      respaldoSha256: digest,
       por: actor.id,
       creadaEn: now,
     });
-    return { ok: true, requisicionId, necesidadesIds: targetIds, creadas, actualizadas, partidas: partidas.length, turnosPersonaSolicitados };
+    return { ok: true, requisicionId, necesidadesIds: targetIds, creadas, actualizadas, partidas: partidas.length, turnosPersonaSolicitados, turnosPersonaAutorizados };
   });
 });
 
@@ -3511,6 +3841,22 @@ export const requisicionesRechazar = endpoint(async (req) => {
     });
     return { ok: true, requisicionId };
   });
+});
+
+export const requisicionesDescargarRespaldo = endpoint(async (req) => {
+  const actor = await perfil(req.auth.uid);
+  const id = String(req.data?.requisicionId || '').trim();
+  if (!idValido(id)) fail('invalid-argument', 'Requisicion invalida.');
+  const snap = await db.doc(`requisicionesPersonal/${id}`).get();
+  if (!snap.exists) fail('not-found', 'La requisicion no existe.');
+  const row = snap.data();
+  await autorizarPropiedad(actor, row.propiedadId);
+  if (!requisicionPuedeAutorizar(actor) && !(requisicionPuedeSolicitar(actor) && row.solicitanteId === actor.id)) fail('permission-denied', 'No puedes consultar el respaldo de esta requisicion.');
+  const support = row.respaldoFirma;
+  if (row.estado !== 'autorizada' || !support?.path || !support.path.startsWith(`requisicionesRespaldos/${row.propiedadId}/${id}/`)) fail('not-found', 'Esta requisicion no tiene papeleta firmada vinculada.');
+  const [bytes] = await getStorage().bucket().file(support.path).download();
+  if (bytes.length > MAX_RESPALDO_BYTES || createHash('sha256').update(bytes).digest('hex') !== support.sha256) fail('failed-precondition', 'No fue posible verificar la integridad de la papeleta.');
+  return { nombre: support.nombre, mime: support.mime, contenido: bytes.toString('base64') };
 });
 
 function serializarRevision(value) {
@@ -3592,6 +3938,7 @@ export const asistenciaGuardarJornadaConRespaldo = endpoint(async req => {
     if (!evidence.exists || evidence.data().estado!=='cargado' || evidence.data().por!==actor.id) fail('failed-precondition','El respaldo ya fue utilizado.');
     if (!property.exists || property.data().activo!==true || !emp.exists || emp.data().tipo!=='eventual' || !personalPuedeOperarEnPropiedad(emp.data(),propiedadId)) fail('failed-precondition','Revisa persona y propiedad.');
     const old=oldSnap.data() || {},person=emp.data();
+    if (!jornadaId && person.eliminado === true) fail('failed-precondition','Restaura primero al eventual para agregar una jornada manual.');
     if (jornadaId && (!oldSnap.exists || old.tipoPersonal!=='eventual' || old.empleadoId!==empleadoId || old.propiedadId!==propiedadId)) fail('failed-precondition','La jornada no corresponde a la persona o propiedad.');
     if (!jornadaId && oldSnap.exists) fail('already-exists','La jornada manual ya existe.');
     if (jornadaId && (tiempoMs(old.actualizadoEn) || 0)!==Number(versionEsperada)) fail('aborted','La jornada cambio. Actualiza el reporte antes de editar.');
@@ -3664,6 +4011,7 @@ export const asistenciaEnviarTurnoRevision = endpoint(async req=>{
     const [fresh,js,ss,prior]=await Promise.all([tx.get(db.doc(`usuarios/${actor.id}`)),tx.get(ref),tx.get(stateRef),tx.get(audit)]);
     if(!puedeRegistrarAsistencia(fresh.data())||!puedeVerPropiedad(fresh.data(),propiedadId))fail('permission-denied','Tus permisos cambiaron.');
     if(prior.exists){if(prior.data().por!==actor.id||prior.data().jornadaId!==jornadaPendienteId)fail('already-exists','Identificador de otra operacion.');return {ok:true,repetido:true};}
+    await validarPropiedadDispositivo(req.data?.dispositivoId, propiedadId, ref => tx.get(ref));
     const j=js.data(),now=Timestamp.now();
     if(!js.exists||j.tipoPersonal!=='eventual'||j.empleadoId!==empleadoId||j.propiedadId!==propiedadId||j.salidaEn||ss.data()?.jornadaAbiertaId!==jornadaPendienteId)fail('failed-precondition','El turno cambio o pertenece a otra propiedad. Actualiza la consulta.');
     if((horasTranscurridasJornada(j,now.toMillis()) ?? 0)<limites.eventual)fail('failed-precondition','El turno todavia no vence.');
@@ -3672,4 +4020,410 @@ export const asistenciaEnviarTurnoRevision = endpoint(async req=>{
     tx.create(audit,{jornadaId:jornadaPendienteId,empleadoId,propiedadId,accion:'enviar_a_revision',anterior:{estado:j.estado,salidaEn:null},nuevo:{estado:'sin_salida',salidaEn:null},motivo:'Seguridad libera el turno vencido para revision de RH. No se registra salida ni una nueva entrada.',por:actor.id,porNombre:actor.nombre || '',creadaEn:now});
     return {ok:true,repetido:false};
   });
+});
+
+// Pago semanal de Eventuales - etapa 1. No registra entregas de efectivo ni cambia jornadas.
+// All actions are callable-only, scoped to the authenticated user and property.
+const MAX_JORNADAS_CORTE = 5000;
+const MAX_BYTES_CORTE = 600 * 1024; // conservative margin below Firestore's 1 MiB document limit
+function datosSemanaPago(data = {}) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) fail('invalid-argument','Selecciona propiedad y semana.');
+  const propiedadId = data.propiedadId;
+  if (!idValido(propiedadId)) fail('invalid-argument','Selecciona una propiedad válida.');
+  let rango;
+  try { rango = rangoPagoSemanal(data.semana); } catch (e) { fail('invalid-argument',e.message); }
+  const semana = data.semana;
+  const ref = db.doc(`pagosSemanalesEventuales/pag_${hash(`${propiedadId}\0${semana}`)}`);
+  return {propiedadId,semana,rango,ref};
+}
+async function contextoPago(tx, uid, datos, permiso = null) {
+  const user = await tx.get(db.doc(`usuarios/${uid}`));
+  const actor = {...(user.data() || {}),id:uid};
+  if (!user.exists || actor.activo !== true || !puedeConsultarPagosEventuales(actor) || (permiso && !tienePermiso(actor,permiso))) fail('permission-denied','No tienes el permiso requerido para pagos de Eventuales.');
+  if (!puedeVerPropiedad(actor,datos.propiedadId)) fail('permission-denied','No tienes acceso a esta propiedad.');
+  const [p,m] = await Promise.all([tx.get(db.doc(`propiedades/${datos.propiedadId}`)),tx.get(db.doc('configuracionAsistencia/mexico'))]);
+  if (!p.exists || p.data()?.activo !== true) fail('failed-precondition','Propiedad no disponible.');
+  const propiedad = p.data();
+  if (m.data()?.propiedadId === datos.propiedadId || normalizarClave(`${propiedad.codigo || ''} ${propiedad.nombre || ''}`).includes('MEXICO')) fail('failed-precondition','Este módulo corresponde a Eventuales de las propiedades operativas, no al checador México.');
+  const zona = propiedad.asistencia?.zonaHoraria || 'America/Mexico_City';
+  const hoy = fechaEnZona(Timestamp.now().toDate(),zona);
+  return { actor, propiedad:{id:datos.propiedadId,nombre:propiedad.nombre || datos.propiedadId}, zona, hoy, semanaTerminada:hoy>datos.rango.hasta };
+}
+async function leerDocumentosPago(tx, collection, ids) {
+  const rows=[];
+  const list=[...new Set(ids.filter(idValido))];
+  for (let i=0;i<list.length;i+=100) {
+    const snaps=await Promise.all(list.slice(i,i+100).map(id=>tx.get(db.doc(`${collection}/${id}`))));
+    rows.push(...snaps.filter(s=>s.exists).map(s=>({...s.data(),id:s.id})));
+  }
+  return rows;
+}
+async function cortePagoActual(tx, datos, ctx) {
+  const [snap, lim] = await Promise.all([
+    tx.get(db.collection('asistenciaJornadas').where('propiedadId','==',datos.propiedadId).where('tipoPersonal','==','eventual')
+      .where('fechaJornada','>=',datos.rango.desde).where('fechaJornada','<=',datos.rango.hasta).orderBy('fechaJornada','desc').limit(MAX_JORNADAS_CORTE+1)),
+    tx.get(db.doc('configuracionAsistencia/limites')),
+  ]);
+  if (snap.docs.length>MAX_JORNADAS_CORTE) fail('failed-precondition','La semana supera 5000 jornadas. No se autorizará un corte incompleto.');
+  const rows=snap.docs.map(s=>({...s.data(),id:s.id}));
+  const [people,programasTodos]=await Promise.all([
+    leerDocumentosPago(tx,'asistenciaPersonal',rows.filter(r=>!r.empleadoNombre || !r.puestoNombre).map(r=>r.empleadoId)),
+    leerDocumentosPago(tx,'programacionPersonal',rows.map(r=>r.programacionId)),
+  ]);
+  const programas=programasTodos.filter(p=>p.propiedadId===datos.propiedadId);
+  const idsProgramas=new Set(programas.map(p=>p.id));
+  const bloqueos=[];
+  for (const r of rows) {
+    if (r.programacionId && !idsProgramas.has(r.programacionId) && !(Number(r.minutosTurnoPlanificado)>0 || (horaValida(r.horaInicioPlanificada) && horaValida(r.horaFinPlanificada)))) {
+      bloqueos.push(`No se pudo recuperar el turno asignado de la jornada ${r.id}.`);
+    }
+  }
+  const limite=numeroHorasConfig(lim.data()?.eventualHorasPendiente,HORAS_PENDIENTE_EVENTUAL_DEFAULT);
+  const prepared=prepararFilas(rows,people,programas).map(r=>({...r,limiteRevisionHoras:r.limiteRevisionHoras || limite}));
+  for (const r of prepared) {
+    if (r.programacionId && !(Number(r.minutosTurnoPlanificado)>0 || (horaValida(r.horaInicioPlanificada) && horaValida(r.horaFinPlanificada)))) bloqueos.push(`Turno asignado sin duración válida: ${r.id}.`);
+  }
+  const corte=construirCorteSemanal(prepared,datos.rango,ctx.zona,bloqueos);
+  const encoded=JSON.stringify(corte);
+  if (Buffer.byteLength(encoded,'utf8')>MAX_BYTES_CORTE) fail('failed-precondition','El corte excede la capacidad segura de esta etapa. No se guardará una semana incompleta.');
+  return {corte,huella:createHash('sha256').update(encoded).digest('hex')};
+}
+function versionPagoRef(datos, revision) { return db.doc(`${datos.ref.path}/versionesPago/${revision}`); }
+function eventoPago(ctx, accion, revision, motivo = '') {
+  return {accion,revision,usuarioId:ctx.actor.id,usuarioNombre:ctx.actor.nombre || ctx.actor.id,fecha:Timestamp.now().toDate().toISOString(),motivo};
+}
+function guardarEventoPago(tx, datos, actual, cambios, evento) {
+  const historial = [...(actual?.historial || []),evento];
+  if (historial.length>100) fail('resource-exhausted','Esta semana alcanzó el límite de revisiones. Solicita revisión técnica; no se perdió el historial.');
+  tx.set(datos.ref,{...cambios,historial},{merge:true});
+  tx.create(db.collection('auditoria').doc(),{accion:`pagos_eventuales_${evento.accion}`,propiedadId:datos.propiedadId,semana:datos.semana,corteId:datos.ref.id,revision:evento.revision,por:evento.usuarioId,motivo:evento.motivo,creadaEn:Timestamp.now()});
+}
+function revisionPagoCoincide(actual, data) {
+  if (!Number.isSafeInteger(data.revision) || data.revision !== (actual?.revision || 0) || data.estadoEsperado !== (actual?.estado || 'borrador')) fail('aborted','La semana cambió en otra sesión. Actualiza antes de continuar.');
+}
+function comprobarCorteListo(corte, ctx) {
+  if (!ctx.semanaTerminada) fail('failed-precondition','La semana aún no termina. Puedes consultar el cálculo; envíalo a validación después del domingo, en la zona horaria de la propiedad.');
+  if (corte.bloqueos.length) fail('failed-precondition','Resuelve los bloqueos de jornadas e importes antes de continuar.');
+}
+export const pagosConsultarSemana = endpoint(async req=>{
+  const datos=datosSemanaPago(req.data);
+  return db.runTransaction(async tx=>{
+    const ctx=await contextoPago(tx,req.auth.uid,datos);
+    const snap=await tx.get(datos.ref), actual=snap.exists?snap.data():null;
+    const prepara=tienePermiso(ctx.actor,PERMISOS.PREPARAR_PAGOS_EVENTUALES);
+    const valida=tienePermiso(ctx.actor,PERMISOS.VALIDAR_PAGOS_EVENTUALES);
+    const estado=actual?.estado || 'borrador';
+    let version=null, revisionHistorica=null, vivo=null, desactualizado=null, errorVerificacion='';
+    if (actual) {
+      const v=await tx.get(versionPagoRef(datos,actual.revision));
+      if (!v.exists) fail('failed-precondition','No se encontró la versión del corte. Solicita revisión técnica.');
+      version=v.data();
+      if (req.data.revisionConsulta!=null && req.data.revisionConsulta!==actual.revision) {
+        const n=req.data.revisionConsulta;
+        if (!Number.isSafeInteger(n)||n<1||n>actual.revision) fail('invalid-argument','Versión inválida.');
+        const old=await tx.get(versionPagoRef(datos,n));
+        if (!old.exists) fail('not-found','No se encontró la versión solicitada.');
+        revisionHistorica=old.data();
+      }
+    }
+    // No disclose live unsubmitted payroll to a read-only or validator-only account.
+    if (prepara || ['pendiente','autorizada'].includes(estado)) {
+      try {
+        const current=await cortePagoActual(tx,datos,ctx);
+        if (prepara && ['borrador','devuelta'].includes(estado)) vivo=current;
+        if (version && ['pendiente','autorizada'].includes(estado)) desactualizado=current.huella!==version.huella || current.corte.bloqueos.length>0;
+      } catch(e) {
+        if (e instanceof HttpsError && e.code==='failed-precondition') errorVerificacion=e.message;
+        else throw e;
+      }
+    }
+    return {propiedad:ctx.propiedad,semana:datos.semana,rango:datos.rango,semanaTerminada:ctx.semanaTerminada,
+      estado,revision:actual?.revision||0,solicitanteId:actual?.solicitanteId||'',historial:actual?.historial||[],
+      version,revisionHistorica,vivo,desactualizado,errorVerificacion,puedePreparar:prepara,puedeValidar:valida,
+      puedeAutorizar:valida && estado==='pendiente' && actual?.solicitanteId!==ctx.actor.id && ctx.semanaTerminada && desactualizado===false && !errorVerificacion};
+  });
+});
+export const pagosEnviarValidacion = endpoint(async req=>{
+  const datos=datosSemanaPago(req.data);
+  return db.runTransaction(async tx=>{
+    const ctx=await contextoPago(tx,req.auth.uid,datos,PERMISOS.PREPARAR_PAGOS_EVENTUALES);
+    const snap=await tx.get(datos.ref), actual=snap.exists?snap.data():null;
+    revisionPagoCoincide(actual,req.data);
+    if (actual && actual.estado!=='devuelta') fail('failed-precondition','La semana ya está en validación o autorizada.');
+    const current=await cortePagoActual(tx,datos,ctx);
+    comprobarCorteListo(current.corte,ctx);
+    if (req.data.huellaEsperada!==current.huella) fail('aborted','Las jornadas cambiaron después de tu consulta. Actualiza y revisa el nuevo total.');
+    const revision=(actual?.revision||0)+1;
+    const evento=eventoPago(ctx,'enviada',revision);
+    tx.create(versionPagoRef(datos,revision),{revision,huella:current.huella,corte:current.corte,enviadoPor:ctx.actor.id,enviadoNombre:evento.usuarioNombre,enviadoEn:evento.fecha});
+    guardarEventoPago(tx,datos,actual,{propiedadId:datos.propiedadId,semana:datos.semana,revision,estado:'pendiente',huella:current.huella,
+      totalCentavos:current.corte.totalCentavos,solicitanteId:ctx.actor.id,solicitanteNombre:evento.usuarioNombre,enviadoEn:evento.fecha,
+      autorizadoPor:null,autorizadoEn:null,entregaIniciada:false},evento);
+    return {estado:'pendiente',revision};
+  });
+});
+export const pagosResolverValidacion = endpoint(async req=>{
+  const datos=datosSemanaPago(req.data);
+  const accion=req.data.accion;
+  if (!['autorizar','devolver','retirar'].includes(accion)) fail('invalid-argument','Acción no válida.');
+  const motivo=accion==='autorizar'?'':textoLimitado(req.data.motivo,500,true,'Motivo');
+  if (accion!=='autorizar' && motivo.length<5) fail('invalid-argument','Describe el motivo con al menos cinco caracteres.');
+  return db.runTransaction(async tx=>{
+    const ctx=await contextoPago(tx,req.auth.uid,datos,PERMISOS.VALIDAR_PAGOS_EVENTUALES);
+    const snap=await tx.get(datos.ref),actual=snap.exists?snap.data():null;
+    revisionPagoCoincide(actual,req.data);
+    if (!actual || actual.estado!==(accion==='retirar'?'autorizada':'pendiente')) fail('failed-precondition','Esta acción no corresponde al estado actual.');
+    if (actual.solicitanteId===ctx.actor.id) fail('permission-denied','No puedes validar, devolver ni retirar una solicitud que tú enviaste. Debe intervenir otra cuenta.');
+    if (actual.entregaIniciada===true) fail('failed-precondition','Ya hay entregas registradas. No se puede reabrir este corte.');
+    if (accion==='autorizar') {
+      const current=await cortePagoActual(tx,datos,ctx);
+      comprobarCorteListo(current.corte,ctx);
+      const v=await tx.get(versionPagoRef(datos,actual.revision));
+      if (!v.exists || current.huella!==v.data().huella || actual.huella!==v.data().huella || req.data.huellaEsperada!==v.data().huella) fail('failed-precondition','Los datos cambiaron desde el envío. Devuelve la semana para que RH prepare una nueva versión.');
+      const evento=eventoPago(ctx,'autorizada',actual.revision);
+      guardarEventoPago(tx,datos,actual,{estado:'autorizada',autorizadoPor:ctx.actor.id,autorizadoNombre:evento.usuarioNombre,autorizadoEn:evento.fecha},evento);
+      return {estado:'autorizada',revision:actual.revision};
+    }
+    if (accion==='retirar' && req.data.confirmoSinEntrega!==true) fail('failed-precondition','Confirma que no se ha entregado efectivo por esta autorización.');
+    const evento=eventoPago(ctx,accion==='retirar'?'autorizacion_retirada':'devuelta',actual.revision,motivo);
+    guardarEventoPago(tx,datos,actual,{estado:'devuelta',autorizadoPor:null,autorizadoNombre:null,autorizadoEn:null},evento);
+    return {estado:'devuelta',revision:actual.revision};
+  });
+});
+
+// ETAPA 2: expedientes privados. Ningun documento o imagen se expone mediante el SDK cliente.
+const INE_MAX_BYTES = 900 * 1024;
+const INE_REAUTH_SECONDS = 300;
+const diaMs = 86400000;
+function ineSesionReciente(req) {
+  const authTime = Number(req.auth?.token?.auth_time);
+  const ahora = Math.floor(Timestamp.now().toMillis() / 1000);
+  if (!Number.isFinite(authTime) || authTime <= 0 || authTime > ahora + 30 || ahora - authTime > INE_REAUTH_SECONDS) {
+    fail('failed-precondition', 'Confirma nuevamente tu contrasena antes de acceder al expediente confidencial.');
+  }
+}
+function inePermiso(actor, accion) {
+  const ok = accion === 'capturar' ? puedeCapturarIdentificacion(actor)
+    : accion === 'consultar' ? puedeConsultarIdentificacion(actor)
+    : accion === 'administrar' ? actor?.activo === true && actor.rol === 'administrador'
+    : puedeAccederExpedientes(actor);
+  if (!ok) fail('permission-denied', 'No tienes acceso a expedientes confidenciales.');
+}
+async function ineActor(req, accion = 'listar') {
+  const actor = await perfil(req.auth.uid);
+  inePermiso(actor, accion);
+  if (['consultar', 'administrar'].includes(accion)) ineSesionReciente(req);
+  return actor;
+}
+function ineIdentificadores(data = {}) {
+  const { propiedadId, empleadoId } = data;
+  if (![propiedadId, empleadoId].every(idValido)) fail('invalid-argument', 'Selecciona una propiedad y una persona validas.');
+  return { propiedadId, empleadoId };
+}
+async function ineFicha(actor, propiedadId, empleadoId, read = ref => ref.get()) {
+  await autorizarPropiedad(actor, propiedadId, read);
+  const snap = await read(db.doc(`asistenciaPersonal/${empleadoId}`));
+  const p = snap.data();
+  if (!snap.exists || p.tipo !== 'eventual' || !propiedadesFichaPersonal(p).includes(propiedadId)) {
+    fail('permission-denied', 'La ficha no esta disponible en esta propiedad.');
+  }
+  return p;
+}
+function ineResumen(doc, actor) {
+  if (!doc || doc.estado === 'retirado') return { estado: 'sin_documento' };
+  if (doc.estado !== 'vigente') return { estado: 'en_revision', ...(actor.rol === 'administrador' && doc.estado === 'retirando' ? { version:doc.version, retiroPendiente:true } : {}) };
+  // RH recibe exclusivamente estado, nunca ruta, hash, fechas o imagen.
+  if (!puedeConsultarIdentificacion(actor)) return { estado: 'registrada' };
+  const autorizadoOrigen = puedeVerPropiedad(actor, doc.propiedadOrigen);
+  return { estado: 'registrada', puedeVer: autorizadoOrigen, ...(autorizadoOrigen ? {
+    version: doc.version, fechaRegistro: encodeTime(doc.creadoEn), revisarEn: encodeTime(doc.revisarEn),
+    requiereRevision: doc.revisarEn?.toMillis?.() <= Timestamp.now().toMillis(), avisoVersion: doc.avisoVersion,
+    propiedadOrigen: doc.propiedadOrigen, responsable: doc.responsable,
+  } : {}) };
+}
+function ineAvisoVisible(data) {
+  if (!data?.activo) return null;
+  return { version: data.version, responsable: data.responsable, texto: data.texto, diasRevision: data.diasRevision };
+}
+function ineBytes(value) {
+  if (typeof value !== 'string' || value.length > Math.ceil(INE_MAX_BYTES / 3) * 4 + 30 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+    fail('invalid-argument', 'Adjunta una fotografia JPG de hasta 900 KB.');
+  }
+  const base64 = value.slice('data:image/jpeg;base64,'.length);
+  const bytes = Buffer.from(base64, 'base64');
+  if (bytes.length < 2500 || bytes.length > INE_MAX_BYTES || bytes.toString('base64') !== base64 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) {
+    fail('invalid-argument', 'La fotografia no es un JPG valido.');
+  }
+  // Comprobar cabecera SOF, dimensiones y comienzo del scan; el navegador vuelve a decodificar.
+  let offset=2, dimensiones=false, scan=false;
+  while(offset+3<bytes.length) {
+    if(bytes[offset++]!==0xff) break;
+    while(bytes[offset]===0xff) offset++;
+    const marker=bytes[offset++];
+    if(marker===0xda){scan=true;break;}
+    if(marker===0xd9||offset+2>bytes.length)break;
+    const len=bytes.readUInt16BE(offset);
+    if(len<2||offset+len>bytes.length)break;
+    if([0xc0,0xc1,0xc2].includes(marker)&&len>=8){
+      const alto=bytes.readUInt16BE(offset+3),ancho=bytes.readUInt16BE(offset+5);
+      dimensiones=Math.min(alto,ancho)>=250&&Math.max(alto,ancho)>=500&&Math.max(alto,ancho)<=2400;
+    }
+    offset+=len;
+  }
+  if(!dimensiones||!scan)fail('invalid-argument','Fotografia ilegible o de dimensiones no admitidas.');
+  return bytes;
+}
+function ineAuditoria(tx, actor, accion, empleadoId, doc, extra = {}) {
+  tx.create(db.collection('expedientesAuditoria').doc(), {
+    accion, empleadoId, propiedadOrigen: doc.propiedadOrigen, version: doc.version,
+    por: actor.id, usuarioNombre: String(actor.nombre || '').slice(0,160), fecha: Timestamp.now(), ...extra,
+  });
+}
+export const expedientesListarPersonal = endpoint(async req => {
+  const actor = await ineActor(req);
+  const propiedadId = req.data?.propiedadId;
+  await autorizarPropiedad(actor, propiedadId);
+  const [multi, legacy, aviso] = await Promise.all([
+    db.collection('asistenciaPersonal').where('propiedadesPermitidas', 'array-contains', propiedadId).get(),
+    db.collection('asistenciaPersonal').where('propiedadId', '==', propiedadId).get(),
+    db.doc(`expedientesPoliticas/${propiedadId}`).get(),
+  ]);
+  const rows = [...new Map([...multi.docs,...legacy.docs].map(d=>[d.id,d])).values()]
+    .filter(d => d.data().tipo === 'eventual' && propiedadesFichaPersonal(d.data()).includes(propiedadId))
+    .filter(d => d.data().eliminado !== true || puedeConsultarIdentificacion(actor))
+    .map(d => ({ id:d.id, nombre:String(d.data().nombre || ''), puesto:String(d.data().puestoNombre || ''), activo:d.data().activo === true, eliminado:d.data().eliminado === true }))
+    .sort((a,b)=>a.nombre.localeCompare(b.nombre,'es') || a.id.localeCompare(b.id));
+  return { rows, aviso: ineAvisoVisible(aviso.data()), captura: puedeCapturarIdentificacion(actor), consulta: puedeConsultarIdentificacion(actor) };
+});
+export const expedientesPublicarAviso = endpoint(async req => {
+  const actor = await ineActor(req, 'administrar');
+  const propiedadId = req.data?.propiedadId;
+  await autorizarPropiedad(actor, propiedadId);
+  const activo = req.data?.activo;
+  if (typeof activo !== 'boolean') fail('invalid-argument','Indica si el aviso se habilita o suspende.');
+  const ref=db.doc(`expedientesPoliticas/${propiedadId}`);
+  const responsable = activo ? textoLimitado(req.data?.responsable,240,true,'Responsable legal') : '';
+  const texto = activo ? textoLimitado(req.data?.texto,18000,true,'Aviso integral aprobado') : '';
+  const diasRevision = Number(req.data?.diasRevision);
+  if (activo && (texto.length < 100 || req.data?.confirmoAprobacion !== true || !Number.isInteger(diasRevision) || diasRevision < 1 || diasRevision > 3650)) {
+    fail('invalid-argument','Captura el aviso integral aprobado, plazo de revision y confirma la revision juridica.');
+  }
+  return db.runTransaction(async tx => {
+    const fresh = { ...((await tx.get(db.doc(`usuarios/${actor.id}`))).data() || {}), id: actor.id };
+    inePermiso(fresh,'administrar');
+    await autorizarPropiedad(fresh,propiedadId,r=>tx.get(r));
+    const old = await tx.get(ref);
+    const version = Number(old.data()?.version || 0) + 1;
+    const row = { activo, version, responsable, texto, diasRevision: activo ? diasRevision : null, fecha:Timestamp.now(), por:actor.id };
+    tx.create(db.doc(`expedientesPoliticas/${propiedadId}/versiones/${version}`),row);
+    tx.set(ref,row);
+    return { aviso:ineAvisoVisible(row), version };
+  });
+});
+export const expedientesConsultarEstado = endpoint(async req => {
+  const actor = await ineActor(req);
+  const {propiedadId,empleadoId}=ineIdentificadores(req.data);
+  await ineFicha(actor,propiedadId,empleadoId);
+  const snap=await db.doc(`expedientesIdentificacion/${empleadoId}`).get();
+  return ineResumen(snap.data(),actor);
+});
+export const expedientesCapturarINE = endpoint(async req => {
+  const actor=await ineActor(req,'capturar');
+  const {propiedadId,empleadoId}=ineIdentificadores(req.data);
+  const p=await ineFicha(actor,propiedadId,empleadoId);
+  if (p.eliminado === true) fail('failed-precondition','La ficha esta eliminada.');
+  const bytes=ineBytes(req.data?.foto);
+  const base=String(req.data?.base || '');
+  const referencia=textoLimitado(req.data?.referencia,160,true,'Referencia de constancia');
+  if (!['consentimiento_documentado','otra_base_documentada'].includes(base) || req.data?.confirmoAviso !== true || req.data?.confirmoCotejo !== true) {
+    fail('failed-precondition','Confirma aviso, base documentada y cotejo fisico antes de guardar.');
+  }
+  const avisoRef=db.doc(`expedientesPoliticas/${propiedadId}`), ref=db.doc(`expedientesIdentificacion/${empleadoId}`);
+  const [aviso,prev]=await Promise.all([avisoRef.get(),ref.get()]);
+  if (!aviso.data()?.activo || aviso.data().version !== req.data?.avisoVersion) fail('failed-precondition','No hay aviso aprobado vigente o cambio su version. Actualiza.');
+  if (prev.exists && prev.data().estado !== 'retirado') fail('already-exists','Ya existe una identificacion. No se puede reemplazar desde RH.');
+  const version=randomBytes(18).toString('hex');
+  const path=`expedientes-identificacion/${empleadoId}/${version}.jpg`;
+  const file=getStorage().bucket().file(path);
+  const digest=createHash('sha256').update(bytes).digest('hex');
+  await file.save(bytes,{resumable:false,preconditionOpts:{ifGenerationMatch:0},metadata:{contentType:'image/jpeg',cacheControl:'private, no-store',contentDisposition:'inline'}});
+  try {
+    await db.runTransaction(async tx => {
+      const fresh={...((await tx.get(db.doc(`usuarios/${actor.id}`))).data() || {}),id:actor.id};
+      inePermiso(fresh,'capturar');
+      const ficha=await ineFicha(fresh,propiedadId,empleadoId,r=>tx.get(r));
+      const [policy,current]=await Promise.all([tx.get(avisoRef),tx.get(ref)]);
+      if(ficha.eliminado===true || !policy.data()?.activo || policy.data().version!==req.data.avisoVersion) fail('failed-precondition','La ficha o el aviso cambiaron. Actualiza.');
+      if(current.exists && current.data().estado!=='retirado') fail('already-exists','Ya existe una identificacion.');
+      const now=Timestamp.now(), d=policy.data();
+      const row={estado:'vigente',version,path,digest,bytes:bytes.length,propiedadOrigen:propiedadId,
+        avisoVersion:d.version,responsable:d.responsable,base,referencia,creadoEn:now,creadoPor:actor.id,
+        revisarEn:Timestamp.fromMillis(now.toMillis()+d.diasRevision*diaMs)};
+      tx.set(ref,row);
+      ineAuditoria(tx,fresh,'captura',empleadoId,row,{avisoVersion:d.version,base});
+    });
+  } catch(e) {
+    // No borrar un objeto confirmado si se perdio la respuesta de la transaccion.
+    try { const current=await ref.get(); if(current.data()?.version!==version) await file.delete({ignoreNotFound:true}); } catch { /* revisar objetos huerfanos en mantenimiento privado */ }
+    throw e;
+  }
+  return { estado:'registrada' };
+});
+export const expedientesVerINE = endpoint(async req => {
+  const actor=await ineActor(req,'consultar');
+  const {propiedadId,empleadoId}=ineIdentificadores(req.data);
+  await ineFicha(actor,propiedadId,empleadoId);
+  const ref=db.doc(`expedientesIdentificacion/${empleadoId}`), snap=await ref.get(), d=snap.data();
+  if(!snap.exists || d.estado!=='vigente') fail('not-found','No hay identificacion disponible.');
+  if(!puedeVerPropiedad(actor,d.propiedadOrigen)) fail('permission-denied','No tienes acceso a la propiedad responsable del documento.');
+  if(req.data?.version !== d.version || !/^[a-f0-9]{36}$/.test(d.version) || d.path!==`expedientes-identificacion/${empleadoId}/${d.version}.jpg`) fail('failed-precondition','El documento cambio. Actualiza.');
+  const [bytes]=await getStorage().bucket().file(d.path).download();
+  if(bytes.length!==d.bytes || bytes.length>INE_MAX_BYTES || createHash('sha256').update(bytes).digest('hex')!==d.digest) fail('data-loss','El documento no supero la verificacion de integridad.');
+  await db.runTransaction(async tx=>{
+    const fresh={...((await tx.get(db.doc(`usuarios/${actor.id}`))).data() || {}),id:actor.id};
+    inePermiso(fresh,'consultar'); ineSesionReciente(req);
+    await ineFicha(fresh,propiedadId,empleadoId,r=>tx.get(r));
+    const current=await tx.get(ref);
+    if(current.data()?.estado!=='vigente'||current.data()?.version!==d.version||!puedeVerPropiedad(fresh,d.propiedadOrigen)) fail('permission-denied','El acceso o documento cambio.');
+    ineAuditoria(tx,fresh,'consulta',empleadoId,d,{propiedadConsulta:propiedadId});
+  });
+  return {foto:`data:image/jpeg;base64,${bytes.toString('base64')}`,marca:`${actor.nombre || actor.id} | ${actor.id} | ${Timestamp.now().toDate().toISOString()}`,venceEnSegundos:60};
+});
+export const expedientesAuditoriaPersona = endpoint(async req=>{
+  const actor=await ineActor(req,'administrar');
+  const {propiedadId,empleadoId}=ineIdentificadores(req.data);
+  await ineFicha(actor,propiedadId,empleadoId);
+  const snap=await db.collection('expedientesAuditoria').where('empleadoId','==',empleadoId).get();
+  const rows=snap.docs.map(s=>s.data()).sort((a,b)=>b.fecha.toMillis()-a.fecha.toMillis()).slice(0,100)
+    .map(d=>({accion:d.accion,por:d.usuarioNombre || d.por,fecha:encodeTime(d.fecha),version:d.version,propiedadOrigen:d.propiedadOrigen}));
+  return {rows,limitado:snap.size>100};
+});
+// Retiro manual, nunca automatico por fecha. Revisar obligaciones/retencion antes de ejecutar.
+export const expedientesRetirarINE = endpoint(async req=>{
+  const actor=await ineActor(req,'administrar');
+  const {propiedadId,empleadoId}=ineIdentificadores(req.data);
+  await ineFicha(actor,propiedadId,empleadoId);
+  const motivo=textoLimitado(req.data?.motivo,300,true,'Motivo');
+  if(motivo.length<10||req.data?.confirmoRetencion!==true) fail('failed-precondition','Confirma que no hay obligacion de conservacion o bloqueo legal y documenta el motivo.');
+  const ref=db.doc(`expedientesIdentificacion/${empleadoId}`);
+  const d=await db.runTransaction(async tx=>{
+    const fresh={...((await tx.get(db.doc(`usuarios/${actor.id}`))).data() || {}),id:actor.id};
+    inePermiso(fresh,'administrar'); ineSesionReciente(req);
+    await ineFicha(fresh,propiedadId,empleadoId,r=>tx.get(r));
+    const s=await tx.get(ref),row=s.data();
+    if(!s.exists||row.estado==='retirado') return null;
+    if(row.version!==req.data?.version||!['vigente','retirando'].includes(row.estado)||row.path!==`expedientes-identificacion/${empleadoId}/${row.version}.jpg`||!/^[a-f0-9]{36}$/.test(row.version))fail('failed-precondition','El documento cambio. Actualiza.');
+    if(row.estado==='vigente') {tx.update(ref,{estado:'retirando',retiroMotivo:motivo,retiroPor:actor.id,retiroEn:Timestamp.now()});ineAuditoria(tx,fresh,'retiro_iniciado',empleadoId,row,{motivo});}
+    return row;
+  });
+  if(!d)return {estado:'sin_documento'};
+  await getStorage().bucket().file(d.path).delete({ignoreNotFound:true});
+  await db.runTransaction(async tx=>{
+    const s=await tx.get(ref);
+    if(s.data()?.estado==='retirado'&&s.data()?.version===d.version)return;
+    if(s.data()?.estado!=='retirando'||s.data()?.version!==d.version)fail('aborted','El estado del expediente cambio.');
+    tx.set(ref,{estado:'retirado',version:d.version,propiedadOrigen:d.propiedadOrigen,retiradoEn:Timestamp.now(),retiradoPor:actor.id});
+    ineAuditoria(tx,actor,'retirado',empleadoId,d);
+  });
+  return {estado:'sin_documento'};
 });

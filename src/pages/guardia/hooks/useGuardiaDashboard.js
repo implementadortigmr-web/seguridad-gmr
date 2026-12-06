@@ -26,6 +26,12 @@ import {
   obtenerUbicacionNativa,
 } from "../../../services/locationService";
 import { getDeviceInfo, isNativeApp } from "../../../services/deviceService";
+import { PERMISOS, tienePermiso } from "../../../../shared/perfilesAcceso";
+import { puedeRegistrarAsistencia } from "../../../../shared/asistenciaDomain";
+import { validarNuevaOperacionDispositivo } from "../../../services/operacionDispositivoService";
+import { feedback } from "../../../services/feedbackService";
+import { propiedadesRecorridosEfectivas, propiedadRecorridoPermitida } from "../../../../shared/restriccionRecorridosDispositivo";
+import { useRestriccionRecorridos } from "./useRestriccionRecorridos";
 import {
   groupRoutesByProperty,
   mapSnapshotRoutes,
@@ -94,6 +100,7 @@ async function obtenerMapaPropiedades() {
   try {
     const snapshot = await getDocs(collection(db, "propiedades"));
     const map = new Map();
+    const activas = [];
 
     snapshot.docs.forEach((documento) => {
       const data = documento.data() || {};
@@ -105,16 +112,17 @@ async function obtenerMapaPropiedades() {
         documento.id;
 
       map.set(documento.id, nombre);
+      if (data.activo === true) activas.push({ propiedadId: documento.id, propiedadNombre: nombre });
 
       if (data.codigo) {
         map.set(data.codigo, nombre);
       }
     });
 
-    return map;
+    return { map, activas };
   } catch (error) {
     console.warn("No fue posible cargar nombres de propiedades:", error);
-    return new Map();
+    return { map: new Map(), activas: null };
   }
 }
 
@@ -261,9 +269,14 @@ export function useGuardiaDashboard({ profile }) {
   const previewRef = useRef("");
   const restoredExecutionForRef = useRef("");
   const processingExpiredRoutesRef = useRef(null);
+  const routeRequestRef = useRef(0);
+  const startingRouteRef = useRef(false);
+  const savingIncidentRef = useRef(false);
 
   const [loading, setLoading] = useState(true);
   const [routes, setRoutes] = useState([]);
+  const [incidentProperties, setIncidentProperties] = useState([]);
+  const [routesLoading, setRoutesLoading] = useState(false);
   const [message, setMessage] = useState("");
 
   const [deviceInfo, setDeviceInfo] = useState(null);
@@ -318,18 +331,39 @@ export function useGuardiaDashboard({ profile }) {
     return normalizarPermisosGuardia(profile);
   }, [profile]);
 
-  const operationalPropertiesKey = useMemo(() => {
-    return safeArray(operationalProperties).join("|");
-  }, [operationalProperties]);
-
   const hasPropertyAccess = useMemo(() => {
     const permisos = safeArray(operationalProperties);
     return permisos.includes("*") || permisos.length > 0;
   }, [operationalProperties]);
 
+  // Un solo filtro por celular para las tres operaciones del panel de guardia.
+  const deviceRoutePolicy = useRestriccionRecorridos({
+    habilitado: isNativeApp() && (tienePermiso(profile, PERMISOS.OPERAR_RECORRIDOS)
+      || tienePermiso(profile, PERMISOS.OPERAR_INCIDENCIAS) || puedeRegistrarAsistencia(profile)),
+    deviceId: deviceInfo?.nativeDeviceId || "",
+    profileId,
+  });
+  const routePropertiesKey = JSON.stringify(propiedadesRecorridosEfectivas(operationalProperties, deviceRoutePolicy.restriccion));
+  const routeProperties = useMemo(() => JSON.parse(routePropertiesKey), [routePropertiesKey]);
+  const routePolicyReady = Boolean(deviceRoutePolicy.restriccion);
+  const puedeRecorrer = tienePermiso(profile, PERMISOS.OPERAR_RECORRIDOS);
+  const puedeIncidencias = tienePermiso(profile, PERMISOS.OPERAR_INCIDENCIAS);
+  const routeScopeRef = useRef({ properties: routeProperties, ready: routePolicyReady, puedeRecorrer, puedeIncidencias });
+  useEffect(() => {
+    routeScopeRef.current = { properties: routeProperties, ready: routePolicyReady, puedeRecorrer, puedeIncidencias };
+  }, [routeProperties, routePolicyReady, puedeRecorrer, puedeIncidencias]);
+
+  // También filtra resultados viejos/caché durante un cambio de configuración.
   const groupedRoutes = useMemo(() => {
-    return groupRoutesByProperty(safeArray(routes));
-  }, [routes]);
+    if (!routePolicyReady) return [];
+    return groupRoutesByProperty(safeArray(routes).filter(route => propiedadRecorridoPermitida(routeProperties, route.propiedadId)));
+  }, [routes, routeProperties, routePolicyReady]);
+
+  // Incidencias no depende de que exista una plantilla de recorrido.
+  const incidentGroups = useMemo(() => {
+    if (!routePolicyReady) return [];
+    return incidentProperties.filter(p => propiedadRecorridoPermitida(routeProperties, p.propiedadId));
+  }, [incidentProperties, routeProperties, routePolicyReady]);
 
   const activePoints = useMemo(() => {
     return safeArray(normalizePoints(activeRoute?.puntos || []));
@@ -415,27 +449,37 @@ export function useGuardiaDashboard({ profile }) {
   }, [profileId, operationalProperties, hasPropertyAccess]);
 
   const loadRoutes = useCallback(async () => {
+    const ticket = ++routeRequestRef.current;
     if (!profileId) {
       setRoutes([]);
-      setLoading(false);
+      setRoutesLoading(false);
       return;
     }
 
     if (!hasPropertyAccess) {
       setRoutes([]);
-      setLoading(false);
+      setRoutesLoading(false);
       setMessage(
         "Tu usuario no tiene propiedades asignadas. Solicita al administrador que te asigne una propiedad."
       );
       return;
     }
 
-    setLoading(true);
+    if (!routePolicyReady || !routeProperties.length) {
+      setRoutes([]);
+      setRoutesLoading(false);
+      return;
+    }
+
+    setRoutesLoading(true);
 
     try {
-      const permisos = safeArray(operationalProperties).filter(Boolean);
+      const permisos = safeArray(routeProperties).filter(Boolean);
       const recorridosRef = collection(db, "plantillasRecorridos");
-      const propiedadesMap = await obtenerMapaPropiedades();
+      const { map: propiedadesMap, activas } = await obtenerMapaPropiedades();
+      if (ticket !== routeRequestRef.current) return;
+      if (activas !== null) setIncidentProperties(activas);
+      if (!tienePermiso(profile, PERMISOS.OPERAR_RECORRIDOS)) { setRoutes([]); return; }
 
       let snapshots = [];
 
@@ -477,9 +521,11 @@ export function useGuardiaDashboard({ profile }) {
         String(a.nombre || "").localeCompare(String(b.nombre || ""), "es")
       );
 
+      if (ticket !== routeRequestRef.current) return;
       setRoutes(recorridosOrdenados);
       setMessage("");
     } catch (error) {
+      if (ticket !== routeRequestRef.current) return;
       console.error("Error cargando recorridos:", error);
 
       setRoutes([]);
@@ -492,9 +538,9 @@ export function useGuardiaDashboard({ profile }) {
         }`
       );
     } finally {
-      setLoading(false);
+      if (ticket === routeRequestRef.current) setRoutesLoading(false);
     }
-  }, [profileId, hasPropertyAccess, operationalProperties]);
+  }, [profileId, hasPropertyAccess, routeProperties, routePolicyReady, profile]);
 
   const loadPendingSync = useCallback(async () => {
     if (!profileId) return;
@@ -678,32 +724,45 @@ export function useGuardiaDashboard({ profile }) {
         return;
       }
 
-      const recorridosActivosLocales = await listarEjecucionesActivasLocal(profileId);
-      const recorridoActivoLocal = safeArray(recorridosActivosLocales)[0];
+      if (startingRouteRef.current) return;
+      startingRouteRef.current = true;
+      try {
+        const recorridosActivosLocales = await listarEjecucionesActivasLocal(profileId);
+        const recorridoActivoLocal = safeArray(recorridosActivosLocales)[0];
 
-      if (recorridoActivoLocal?.id) {
-        const restaurado = await restoreActiveExecution();
-        if (restaurado) {
+        if (recorridoActivoLocal?.id) {
+          const restaurado = await restoreActiveExecution();
+          if (restaurado) {
+            setMessage(
+              "Ya existe un recorrido activo guardado en este dispositivo. Continúalo antes de iniciar otro."
+            );
+            return;
+          }
+        }
+
+        const tieneRecorridoPausado = safeArray(pausedExecutions).some(
+          (ejecucion) => ejecucion?.estado === "pausado"
+        );
+
+        if (tieneRecorridoPausado) {
           setMessage(
-            "Ya existe un recorrido activo guardado en este dispositivo. Continúalo antes de iniciar otro."
+            "Tienes un recorrido pausado. Debes continuarlo antes de iniciar otro."
           );
           return;
         }
-      }
 
-      const tieneRecorridoPausado = safeArray(pausedExecutions).some(
-        (ejecucion) => ejecucion?.estado === "pausado"
-      );
-
-      if (tieneRecorridoPausado) {
-        setMessage(
-          "Tienes un recorrido pausado. Debes continuarlo antes de iniciar otro."
-        );
-        return;
-      }
-
-      try {
+        // La restricción no cancela ni modifica recorridos históricos, activos o pausados.
+        if (!routeScopeRef.current.puedeRecorrer || !routeScopeRef.current.ready || !propiedadRecorridoPermitida(routeScopeRef.current.properties, route.propiedadId)) {
+          setMessage("Este recorrido no está habilitado para las propiedades de este celular. Actualiza o contacta al administrador.");
+          return;
+        }
         setMessage("Iniciando recorrido...");
+        if (isNativeApp()) {
+          await validarNuevaOperacionDispositivo({ dispositivoId: deviceInfo?.nativeDeviceId, propiedadId: route.propiedadId, operacion: 'recorridos' });
+        }
+        if (!routeScopeRef.current.puedeRecorrer || !routeScopeRef.current.ready || !propiedadRecorridoPermitida(routeScopeRef.current.properties, route.propiedadId)) {
+          throw new Error('Este recorrido ya no está habilitado para este celular.');
+        }
 
         const puntos = safeArray(normalizePoints(route?.puntos || []));
 
@@ -720,9 +779,9 @@ export function useGuardiaDashboard({ profile }) {
           "Propiedad";
 
         const dispositivoId =
-          registeredDevice?.id ||
-          registeredDevice?.deviceId ||
+          deviceInfo?.nativeDeviceId ||
           deviceInfo?.deviceId ||
+          registeredDevice?.deviceId ||
           "dispositivo-alpha";
 
         const dispositivoNombre =
@@ -777,6 +836,8 @@ export function useGuardiaDashboard({ profile }) {
             error?.message || "Revisa la base local offline."
           }`
         );
+      } finally {
+        startingRouteRef.current = false;
       }
     },
     [
@@ -906,7 +967,8 @@ export function useGuardiaDashboard({ profile }) {
         guardiaId: profileId,
         guardiaNombre: profileName,
         dispositivoId:
-          registeredDevice?.id ||
+          activeExecution?.dispositivoId ||
+          deviceInfo?.nativeDeviceId ||
           registeredDevice?.deviceId ||
           deviceInfo?.deviceId ||
           "dispositivo-alpha",
@@ -986,6 +1048,10 @@ export function useGuardiaDashboard({ profile }) {
   ]);
 
 const openIncidentModal = useCallback((context = {}) => {
+  if (!routeScopeRef.current.puedeIncidencias || !routeScopeRef.current.ready || !propiedadRecorridoPermitida(routeScopeRef.current.properties, context.propiedadId)) {
+    feedback.warning('Esta propiedad no está habilitada para registrar incidencias desde este celular.');
+    return;
+  }
   setIncidentTipo(context.tipo || "proveedor");
   setIncidentDescripcion("");
   setIncidentContext(context || null);
@@ -1012,25 +1078,22 @@ const closeIncidentModal = useCallback(() => {
     }
 
     const propiedadId =
-      activeRoute?.propiedadId ||
-      activeExecution?.propiedadId ||
-      payload.propiedadId ||
       incidentContext?.propiedadId ||
-      safeArray(operationalProperties).find((item) => item !== "*") ||
+      payload.propiedadId ||
       "";
 
     const propiedadNombre =
-      activeRoute?.propiedadNombre ||
-      activeExecution?.propiedadNombre ||
-      payload.propiedadNombre ||
       incidentContext?.propiedadNombre ||
+      payload.propiedadNombre ||
       "";
 
-    if (!propiedadId) {
-      setMessage("No se encontró la propiedad para la incidencia.");
+    if (!routeScopeRef.current.puedeIncidencias || !routeScopeRef.current.ready || !propiedadRecorridoPermitida(routeScopeRef.current.properties, propiedadId)) {
+      feedback.warning('Esta propiedad no está habilitada para registrar incidencias desde este celular. No se ha guardado la incidencia.');
       return;
     }
 
+    if (savingIncidentRef.current) return;
+    savingIncidentRef.current = true;
     setSavingIncident(true);
     setMessage("Guardando incidencia...");
 
@@ -1059,6 +1122,12 @@ const closeIncidentModal = useCallback(() => {
         ),
       ]);
 
+      if (isNativeApp()) {
+        await validarNuevaOperacionDispositivo({ dispositivoId: deviceInfo?.nativeDeviceId, propiedadId, operacion: 'incidencias' });
+      }
+      if (!routeScopeRef.current.puedeIncidencias || !routeScopeRef.current.ready || !propiedadRecorridoPermitida(routeScopeRef.current.properties, propiedadId)) {
+        throw new Error('Esta propiedad ya no está habilitada para este celular. No se guardó la incidencia.');
+      }
       const campos = payload.campos || {};
       const firmas = payload.firmas || {};
 
@@ -1075,9 +1144,9 @@ const closeIncidentModal = useCallback(() => {
         guardiaNombre: profileName,
 
         dispositivoId:
-          registeredDevice?.id ||
-          registeredDevice?.deviceId ||
+          deviceInfo?.nativeDeviceId ||
           deviceInfo?.deviceId ||
+          registeredDevice?.deviceId ||
           "dispositivo-alpha",
         dispositivoNombre:
           registeredDevice?.nombre || deviceInfo?.model || "Dispositivo",
@@ -1121,21 +1190,20 @@ const closeIncidentModal = useCallback(() => {
       closeIncidentModal();
     } catch (error) {
       console.error("Error guardando incidencia:", error);
-      setMessage(error?.message || "No fue posible guardar la incidencia.");
+      setMessage("");
+      feedback.error(error?.message || "No fue posible guardar la incidencia.");
     } finally {
+      savingIncidentRef.current = false;
       setSavingIncident(false);
     }
   },
   [
-    activeExecution,
-    activeRoute,
     incidentTipo,
     incidentContext,
     profileId,
     profileName,
     registeredDevice,
     deviceInfo,
-    operationalProperties,
     closeIncidentModal,
     loadPendingIncidents,
   ]
@@ -1468,7 +1536,8 @@ const finishRouteEarly = useCallback(async () => {
       guardiaId: profileId,
       guardiaNombre: profileName,
       dispositivoId:
-        registeredDevice?.id ||
+        activeExecution?.dispositivoId ||
+        deviceInfo?.nativeDeviceId ||
         registeredDevice?.deviceId ||
         deviceInfo?.deviceId ||
         "dispositivo-alpha",
@@ -1615,7 +1684,8 @@ const finishRouteEarly = useCallback(async () => {
           puntosCompletados: completed,
           puntosPendientes: missing,
           dispositivoId:
-            registeredDevice?.id ||
+            activeExecution?.dispositivoId ||
+            deviceInfo?.nativeDeviceId ||
             registeredDevice?.deviceId ||
             deviceInfo?.deviceId ||
             "dispositivo-alpha",
@@ -1795,7 +1865,7 @@ const finishRouteEarly = useCallback(async () => {
   useEffect(() => {
     if (!profileId) return;
     loadRoutes();
-  }, [profileId, operationalPropertiesKey, loadRoutes]);
+  }, [profileId, loadRoutes]);
 
   useEffect(() => {
     if (!profileId) return;
@@ -1875,6 +1945,14 @@ const finishRouteEarly = useCallback(async () => {
   hasPropertyAccess,
   registeredDevice,
   deviceInfo,
+  deviceRoutePolicy,
+  routeProperties,
+  routesLoading,
+  incidentGroups,
+  refreshDevicePolicy: () => {
+    deviceRoutePolicy.refresh();
+    if (!deviceInfo?.nativeDeviceId && deviceRoutePolicy.habilitado) loadDevice();
+  },
 
   groupedRoutes,
   loadRoutes,

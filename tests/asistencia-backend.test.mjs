@@ -9,7 +9,7 @@ import * as presets from '../functions/perfilesAcceso.js';
 
 class HttpsError extends Error { constructor(code, message) { super(message); this.code = code; } }
 function harness() {
-  const docs = new Map(); const objects = new Map(); const accounts = new Map(); let generated = 0; let clock = Date.parse('2026-09-07T15:00:00Z'); let queue = Promise.resolve();
+  const docs = new Map(); const objects = new Map(); const accounts = new Map(); let generated = 0; let clock = Date.parse('2026-09-07T15:00:00Z'); let queue = Promise.resolve(); let beforeTransaction = null;
   class Stamp { constructor(ms) { this.ms = ms; } toMillis() { return this.ms; } toDate() { return new Date(this.ms); } static now() { return new Stamp(clock); } static fromDate(d) { return new Stamp(d.getTime()); } static fromMillis(ms) { return new Stamp(ms); } }
   function snapshot(ref) { return { id: ref.id, ref, exists: docs.has(ref.path), data: () => docs.get(ref.path) }; }
   function doc(path) { return { path, id: path.split('/').at(-1), get: async () => snapshot(doc(path)),
@@ -27,6 +27,7 @@ function harness() {
   const db = { doc, collection,
     runTransaction(fn) {
       const operation = queue.then(async () => {
+        if (beforeTransaction) { const hook = beforeTransaction; beforeTransaction = null; hook(); }
         const changes = [];
         const result = await fn({
           get: async (ref) => { assert.equal(changes.length, 0, 'all reads must precede writes'); return ref._query ? ref.get() : snapshot(ref); },
@@ -56,7 +57,7 @@ function harness() {
   };
   let source = fs.readFileSync(new URL('../functions/index.js', import.meta.url), 'utf8');
   source = source.replace(/import[\s\S]*?from '[^']+';\n/g, '').replaceAll('export const ', 'const ');
-  const names = [...source.matchAll(/const (asistencia\w+) = endpoint/g)].map((m) => m[1]);
+  const names = [...source.matchAll(/const ((?:asistencia\w+|operacionValidarDispositivo)) = endpoint/g)].map((m) => m[1]);
   const deps = { initializeApp: () => {}, getFirestore: () => db, getStorage: () => storage,
     getAuth: () => auth, onCall: (_options, handler) => handler, onSchedule: (_options, handler) => handler,
     HttpsError, Timestamp: Stamp, createHash, randomBytes, scryptSync, timingSafeEqual, ...domain, ...presets, ...operacion };
@@ -98,7 +99,7 @@ function harness() {
     const validacionPin = propiedadId === 'mexico' ? autorizarPin(propiedadId) : '';
     return { auth: { uid }, data: { solicitudId, empleadoId, propiedadId, tipo, fotoPath, validacionPin, ...extra } };
   }
-  return { handlers, docs, objects, accounts, request, advance: (ms) => { clock += ms; } };
+  return { handlers, docs, objects, accounts, request, advance: (ms) => { clock += ms; }, beforeNextTransaction: fn => { beforeTransaction = fn; } };
 }
 test('backend: valid entry and retry use same record', async () => {
   const h = harness(); const req = h.request('req1');
@@ -511,4 +512,135 @@ test('backend: after 60 minutes a closed eventual shift is treated as a normal n
   );
   assert.equal(created.tipo, 'entrada');
   assert.equal(h.docs.get('asistenciaJornadas/old_new').estado, 'abierta');
+});
+
+// Piloto de propiedades por dispositivo: ejecuta los handlers reales con Firestore simulado.
+function prepararPilotoDispositivo(h) {
+  prepararEventualHrmReciente(h);
+  h.docs.get('usuarios/operador').propiedadesPermitidas = ['hrm', 'ab'];
+  h.docs.get('asistenciaPersonal/emp_prueba').propiedadesPermitidas = ['hrm', 'ab'];
+  h.docs.set('propiedades/ab', { activo: true, nombre: 'Agua Bendita', asistencia: { zonaHoraria: 'America/Mexico_City' } });
+  h.docs.set('restriccionesRecorridosDispositivo/celHRM', { activo: true, propiedadesIds: ['hrm'] });
+  h.docs.set('restriccionesRecorridosDispositivo/celAB', { activo: true, propiedadesIds: ['ab'] });
+}
+function callPiloto(data) { return { auth: { uid: 'operador' }, data }; }
+function entradaPiloto(h, id, propiedadId, dispositivoId, extra = {}) {
+  return h.request(id, 'entrada', { propiedadId, dispositivoId, fotoPath: '', validacionPin: '', ...extra });
+}
+
+test('piloto: el mismo guardia usa diferentes celulares para recorridos e incidencias', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  for (const operacion of ['recorridos', 'incidencias']) {
+    for (const [dispositivoId, propiedadId, otra] of [['celHRM','hrm','ab'],['celAB','ab','hrm']]) {
+      assert.equal((await h.handlers.operacionValidarDispositivo(callPiloto({ dispositivoId, propiedadId, operacion }))).ok, true);
+      await assert.rejects(h.handlers.operacionValidarDispositivo(callPiloto({ dispositivoId, propiedadId: otra, operacion })), e => e.code === 'permission-denied' && /celular/.test(e.message));
+    }
+  }
+});
+test('piloto: no concede una propiedad que el usuario no tiene y respeta permiso de modulo', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  h.docs.get('usuarios/operador').propiedadesPermitidas = ['hrm'];
+  await assert.rejects(h.handlers.operacionValidarDispositivo(callPiloto({ dispositivoId:'celAB', propiedadId:'ab', operacion:'incidencias' })), /No tienes acceso/);
+  h.docs.get('usuarios/operador').permisosSistema = ['operacion.asistencia'];
+  await assert.rejects(h.handlers.operacionValidarDispositivo(callPiloto({ dispositivoId:'celHRM', propiedadId:'hrm', operacion:'recorridos' })), /no tiene permiso/);
+});
+test('piloto: celular no configurado o desactivado mantiene los permisos del usuario', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  h.docs.get('restriccionesRecorridosDispositivo/celHRM').activo = false;
+  for (const dispositivoId of ['sinConfig','celHRM']) {
+    assert.equal((await h.handlers.operacionValidarDispositivo(callPiloto({ dispositivoId, propiedadId:'ab', operacion:'incidencias' }))).ok, true);
+  }
+  const result = await h.handlers.asistenciaConsultarEmpleado(callPiloto({ dispositivoId:'celHRM', propiedadId:'ab', clave:'P01' }));
+  assert.equal(result.propiedad.id, 'ab');
+});
+test('piloto: exige un identificador valido cuando el cliente lo declara y no abre configuraciones invalidas', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  for (const dispositivoId of ['', null, 'dispositivo-alpha', 'a/b', undefined]) {
+    await assert.rejects(h.handlers.operacionValidarDispositivo(callPiloto({ dispositivoId, propiedadId:'hrm', operacion:'recorridos' })), e => e.code === 'invalid-argument');
+  }
+  h.docs.set('restriccionesRecorridosDispositivo/celHRM', { activo: true });
+  await assert.rejects(h.handlers.asistenciaConsultarEmpleado(callPiloto({ dispositivoId:'celHRM', propiedadId:'hrm', clave:'P01' })), /celular/);
+});
+test('piloto: no permite consultar QR ni listar pendientes de otra propiedad', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  await assert.rejects(h.handlers.asistenciaConsultarEmpleado(callPiloto({ dispositivoId:'celHRM', propiedadId:'ab', clave:'P01' })), /celular/);
+  await assert.rejects(h.handlers.asistenciaListarTurnosPendientes(callPiloto({ dispositivoId:'celHRM', propiedadId:'ab' })), /celular/);
+  const result = await h.handlers.asistenciaConsultarEmpleado(callPiloto({ dispositivoId:'celAB', propiedadId:'ab', clave:'P01' }));
+  assert.equal(result.propiedad.id, 'ab'); assert.equal(result.movimiento, 'entrada');
+  assert.deepEqual((await h.handlers.asistenciaListarTurnosPendientes(callPiloto({ dispositivoId:'celAB', propiedadId:'ab' }))).rows, []);
+});
+test('piloto: el personal tambien debe estar autorizado para la propiedad del celular', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  h.docs.get('asistenciaPersonal/emp_prueba').propiedadesPermitidas = ['hrm'];
+  await assert.rejects(h.handlers.asistenciaConsultarEmpleado(callPiloto({ dispositivoId:'celAB', propiedadId:'ab', clave:'P01' })), /no esta asignada/);
+  await assert.rejects(h.handlers.asistenciaRegistrarMovimiento(entradaPiloto(h,'no_personal','ab','celAB')), /Empleado no encontrado/);
+  assert.equal(h.docs.has('asistenciaJornadas/no_personal'), false);
+});
+test('piloto: QR entrada y salida solo en propiedad permitida y guarda identificador informado', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  await assert.rejects(h.handlers.asistenciaRegistrarMovimiento(entradaPiloto(h,'no_ab','ab','celHRM')), /celular/);
+  assert.equal(h.docs.has('asistenciaMovimientos/no_ab'),false);
+  await h.handlers.asistenciaRegistrarMovimiento(entradaPiloto(h,'in_ab','ab','celAB'));
+  assert.equal(h.docs.get('asistenciaMovimientos/in_ab').dispositivoId,'celAB');
+  h.advance(8*3600000);
+  const salida = h.request('out_ab','salida',{ propiedadId:'ab',dispositivoId:'celHRM',jornadaEsperadaId:'in_ab',fotoPath:'',validacionPin:'' });
+  await assert.rejects(h.handlers.asistenciaRegistrarMovimiento(salida),/celular/);
+  assert.equal(h.docs.get('asistenciaJornadas/in_ab').salidaEn,null);
+  await h.handlers.asistenciaRegistrarMovimiento({...salida,data:{...salida.data,dispositivoId:'celAB'}});
+  assert.equal(h.docs.get('asistenciaJornadas/in_ab').estado,'completa');
+  assert.equal(h.docs.get('asistenciaMovimientos/out_ab').dispositivoId,'celAB');
+});
+test('piloto: revalida el filtro en la transaccion si cambia durante una checada', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  h.beforeNextTransaction(() => { h.docs.get('restriccionesRecorridosDispositivo/celHRM').propiedadesIds = ['ab']; });
+  await assert.rejects(h.handlers.asistenciaRegistrarMovimiento(entradaPiloto(h,'cambio','hrm','celHRM')), /celular/);
+  assert.equal(h.docs.has('asistenciaJornadas/cambio'),false);
+  assert.equal(h.docs.has('asistenciaMovimientos/cambio'),false);
+});
+test('piloto: consultar y reintentar la misma checada ya confirmada no genera otra aun si cambia el filtro', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  const req = entradaPiloto(h,'confirmada','hrm','celHRM');
+  await h.handlers.asistenciaRegistrarMovimiento(req);
+  h.docs.get('restriccionesRecorridosDispositivo/celHRM').propiedadesIds=['ab'];
+  assert.equal((await h.handlers.asistenciaConsultarSolicitud(callPiloto({ solicitudId:'confirmada' }))).confirmado,true);
+  assert.equal((await h.handlers.asistenciaRegistrarMovimiento(req)).repetido,true);
+  assert.equal([...h.docs.keys()].filter(k=>k.startsWith('asistenciaJornadas/')).length,1);
+});
+test('piloto: no permite continuar una jornada reciente desde otra propiedad configurada', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  await h.handlers.asistenciaRegistrarMovimiento(entradaPiloto(h,'in_reciente','hrm','celHRM'));
+  h.advance(8*3600000);
+  await h.handlers.asistenciaRegistrarMovimiento(h.request('out_reciente','salida',{ propiedadId:'hrm',dispositivoId:'celHRM',jornadaEsperadaId:'in_reciente',fotoPath:'',validacionPin:'' }));
+  const data = {solicitudId:'reabrir',empleadoId:'emp_prueba',propiedadId:'hrm',jornadaCerradaId:'in_reciente'};
+  await assert.rejects(h.handlers.asistenciaReabrirJornadaReciente(callPiloto({...data,dispositivoId:'celAB'})),/celular/);
+  assert.equal(h.docs.get('asistenciaJornadas/in_reciente').estado,'completa');
+  assert.equal((await h.handlers.asistenciaReabrirJornadaReciente(callPiloto({...data,dispositivoId:'celHRM'}))).jornadaReabierta,true);
+});
+test('piloto: no cambia un turno vencido de otra propiedad, ni desde consulta ni envio a revision', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  await h.handlers.asistenciaRegistrarMovimiento(entradaPiloto(h,'vencida','hrm','celHRM'));
+  h.advance(17*3600000);
+  await assert.rejects(h.handlers.asistenciaConsultarEmpleado(callPiloto({ dispositivoId:'celAB',propiedadId:'ab',clave:'P01' })),/otra propiedad/);
+  assert.equal(h.docs.get('asistenciaJornadas/vencida').estado,'abierta');
+  const data = { solicitudId:'revision_vencida', empleadoId:'emp_prueba', propiedadId:'hrm', jornadaPendienteId:'vencida' };
+  await assert.rejects(h.handlers.asistenciaEnviarTurnoRevision(callPiloto({...data,dispositivoId:'celAB'})),/celular/);
+  assert.equal(h.docs.get('asistenciaEstado/emp_prueba').jornadaAbiertaId,'vencida');
+  assert.equal((await h.handlers.asistenciaEnviarTurnoRevision(callPiloto({...data,dispositivoId:'celHRM'}))).ok,true);
+});
+test('piloto: no resuelve una jornada vencida de practicante que pertenece a otra propiedad', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  h.docs.get('asistenciaPersonal/emp_prueba').tipo='practicante';
+  h.docs.get('asistenciaClaves/P01').tipo='practicante';
+  await h.handlers.asistenciaRegistrarMovimiento(entradaPiloto(h,'pract_vencida','hrm','celHRM'));
+  h.advance(17*3600000);
+  const data = { solicitudId:'pract_nueva', empleadoId:'emp_prueba', propiedadId:'ab', jornadaPendienteId:'pract_vencida', dispositivoId:'celAB' };
+  await assert.rejects(h.handlers.asistenciaResolverTurnoPendiente(callPiloto(data)),/otra propiedad|propiedad no habilitada/);
+  assert.equal(h.docs.has('asistenciaJornadas/pract_nueva'),false);
+  assert.equal(h.docs.get('asistenciaEstado/emp_prueba').jornadaAbiertaId,'pract_vencida');
+});
+test('piloto: APK anterior sin ID mantiene compatibilidad (no hay enrolamiento obligatorio)', async () => {
+  const h = harness(); prepararPilotoDispositivo(h);
+  const result=await h.handlers.asistenciaRegistrarMovimiento(h.request('legacy_entrada','entrada',{ propiedadId:'ab',fotoPath:'',validacionPin:'' }));
+  assert.equal(result.tipo,'entrada');
+  assert.equal(h.docs.get('asistenciaMovimientos/legacy_entrada').dispositivoId,undefined);
 });

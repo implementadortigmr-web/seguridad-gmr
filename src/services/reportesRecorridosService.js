@@ -40,14 +40,6 @@ export async function consultarRecorridosPorRango({
     throw new Error('La fecha inicial no puede ser posterior a la fecha final.');
   }
 
-  const snap = await getDocs(
-    query(
-      collection(db, 'ejecucionesRecorridos'),
-      where('finalizadaEn', '>=', inicioIso),
-      where('finalizadaEn', '<=', finIso)
-    )
-  );
-
   const restringirPorPropiedad = Array.isArray(propiedadesPermitidas);
   const permitidas = restringirPorPropiedad
     ? propiedadesPermitidas.filter(Boolean)
@@ -57,7 +49,11 @@ export async function consultarRecorridosPorRango({
     ? new Set(permitidas)
     : null;
 
-  return snap.docs
+  const rango = [where('finalizadaEn', '>=', inicioIso), where('finalizadaEn', '<=', finIso)];
+  const scopes = setPermitidas ? [...setPermitidas] : [null];
+  const snaps = await Promise.all(scopes.map(id => getDocs(query(collection(db, 'ejecucionesRecorridos'),
+    ...(id ? [where('propiedadId', '==', id)] : []), ...rango))));
+  return snaps.flatMap(snap => snap.docs)
     .map((document) => ({ id: document.id, ...document.data() }))
     .filter((row) => !setPermitidas || setPermitidas.has(row.propiedadId))
     .sort((a, b) => {
@@ -67,13 +63,14 @@ export async function consultarRecorridosPorRango({
     });
 }
 
-export async function consultarEvidenciasRecorrido(ejecucionId) {
+export async function consultarEvidenciasRecorrido(ejecucionId, propiedadId = null) {
   if (!ejecucionId) return [];
 
   const snap = await getDocs(
     query(
       collection(db, 'evidenciasPuntos'),
       where('ejecucionId', '==', ejecucionId),
+      ...(propiedadId ? [where('propiedadId', '==', propiedadId)] : []),
       limit(250)
     )
   );

@@ -1523,3 +1523,15 @@
     padding: 14px;
   }
 }
+/* Información de configuración del piloto, separada de asistencia e incidencias. */
+.guardia-device-route-id { display: block; overflow-wrap: anywhere; user-select: all; font-size: .9rem; padding: 8px; background: #f0f4f7; border-radius: 8px; }
+
+/* Información técnica discreta, fuera de la lista de recorridos. */
+.guardia-brand-row { display:flex; align-items:center; justify-content:space-between; gap:7px; }
+.guardia-device-info { position:relative; }
+.guardia-device-info summary { cursor:pointer; list-style:none; width:32px; height:32px; display:grid; place-items:center; border:1px solid #dbe4ea; border-radius:50%; color:#1f6f86; background:#fff; }
+.guardia-device-info summary::-webkit-details-marker { display:none; }
+.guardia-device-info summary:focus-visible { outline:2px solid #1f6f86; outline-offset:2px; }
+.guardia-device-info-popover { position:absolute; z-index:20; top:38px; right:0; width:min(280px, calc(100vw - 40px)); box-sizing:border-box; padding:12px; border:1px solid #dbe4ea; border-radius:12px; background:#fff; box-shadow:0 8px 22px #102b3b24; color:#102b3b; font-size:.85rem; }
+.guardia-device-info-popover p { margin:8px 0; font-size:.8rem; font-weight:500; overflow-wrap:anywhere; }
+@media(max-width:760px){.guardia-topbar > div:first-child{width:100%;min-width:0}.guardia-device-info-popover{width:min(280px,calc(100vw - 36px));}}

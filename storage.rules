@@ -55,6 +55,29 @@ service firebase.storage {
         && perfilActual().permisosSistema is list;
     }
 
+    function permisosFlexiblesActivos() {
+      return tienePermisosPersonalizados()
+        && perfilActual().keys().hasAny(['permisosFlexibles'])
+        && perfilActual().permisosFlexibles == true
+        && perfilActual().rol in ['supervisor', 'solicitante', 'rh', 'nominas', 'guardia', 'asistencia', 'validador_pagos', 'tesoreria'];
+    }
+
+    function permisoCatalogo(permiso) {
+      return permiso in [
+        'configuracion.personal', 'configuracion.puestos', 'configuracion.horarios',
+        'rh.planeacion_personal', 'rh.solicitar_personal', 'rh.autorizar_requisiciones_personal',
+        'asistencia.resolver_turnos_eventuales', 'reportes.recorridos', 'reportes.incidencias',
+        'reportes.eventuales', 'reportes.practicantes', 'reportes.mexico',
+        'operacion.recorridos', 'operacion.incidencias', 'operacion.asistencia',
+        'pagos.preparar_eventuales', 'pagos.validar_eventuales', 'pagos.consultar_eventuales',
+        'expedientes.capturar_ine', 'expedientes.consultar_ine'
+      ];
+    }
+
+    function operadorSeguridad() {
+      return esGuardia() || permisosFlexiblesActivos();
+    }
+
     function permisoBaseRol(permiso) {
       return esAdministrador()
         || (esRH() && permiso in ['reportes.eventuales', 'reportes.practicantes', 'reportes.mexico'])
@@ -62,7 +85,7 @@ service firebase.storage {
         || (esSupervisor() && permiso in ['reportes.recorridos', 'reportes.incidencias'])
         || (esGuardia() && (
           permiso in ['operacion.recorridos', 'operacion.incidencias']
-          || (perfilActual().modulosPermitidos is list
+          || (perfilActual().keys().hasAny(['modulosPermitidos']) && perfilActual().modulosPermitidos is list
             && perfilActual().modulosPermitidos.hasAny(['asistencia'])
             && permiso == 'operacion.asistencia')
         ))
@@ -71,6 +94,9 @@ service firebase.storage {
 
     function permisoPermitidoRol(permiso) {
       return esAdministrador()
+        || (permisosFlexiblesActivos() && permisoCatalogo(permiso)
+          && (permiso != 'expedientes.capturar_ine' || esRH())
+          && (permiso != 'expedientes.consultar_ine' || perfilActual().rol == 'tesoreria'))
         || (esRH() && permiso in [
           'configuracion.personal', 'reportes.eventuales', 'reportes.practicantes', 'reportes.mexico'
         ])
@@ -99,11 +125,29 @@ service firebase.storage {
         );
     }
 
+    function propiedadesCuenta() {
+      return perfilActual().keys().hasAny(['propiedadesPermitidas'])
+        && perfilActual().propiedadesPermitidas is list
+        && perfilActual().propiedadesPermitidas.size() > 0
+        ? perfilActual().propiedadesPermitidas
+        : ((!permisosFlexiblesActivos() && esSupervisor()
+            && perfilActual().keys().hasAny(['propiedadesAsignadas'])
+            && perfilActual().propiedadesAsignadas is list
+            && perfilActual().propiedadesAsignadas.size() > 0)
+          ? perfilActual().propiedadesAsignadas
+          : (perfilActual().keys().hasAny(['propiedadId']) && perfilActual().propiedadId is string
+              ? ((!permisosFlexiblesActivos() && esSupervisor() && perfilActual().propiedadId == 'todas')
+                ? ['*'] : (perfilActual().propiedadId == 'todas' ? [] : [perfilActual().propiedadId])) : []));
+    }
+
+    function accesoGlobalPropiedades() {
+      return esAdministrador() || (!esAsistencia() && propiedadesCuenta().hasAny(['*']));
+    }
+
     function puedeVerPropiedad(propiedadId) {
-      return esAdministrador()
-        || perfilActual().propiedadesPermitidas.hasAny(['*'])
-        || perfilActual().propiedadesPermitidas.hasAny([propiedadId])
-        || perfilActual().propiedadId == propiedadId;
+      return esAdministrador() || (esAsistencia()
+        ? propiedadesCuenta().size() == 1 && propiedadesCuenta().hasAny([propiedadId])
+        : accesoGlobalPropiedades() || propiedadesCuenta().hasAny([propiedadId]));
     }
 
     function esImagenValida3MB() {
@@ -111,17 +155,20 @@ service firebase.storage {
         && request.resource.contentType.matches('image/.*');
     }
 
+    match /expedientes-identificacion/{archivo=**} { allow read, write: if false; }
+
     match /evidencias/{propiedadId}/{guardiaId}/{ejecucionId}/{archivoId} {
       allow read: if usuarioActivo()
         && (
           esAdministrador()
-          || (esSupervisor() && tienePermisoSistema('reportes.recorridos'))
+          || (tienePermisoSistema('reportes.recorridos') && puedeVerPropiedad(propiedadId))
           || (request.auth.uid == guardiaId && tienePermisoSistema('operacion.recorridos'))
         );
 
-      allow create, update: if esGuardia()
+      allow create, update: if operadorSeguridad()
         && tienePermisoSistema('operacion.recorridos')
         && request.auth.uid == guardiaId
+        && (!permisosFlexiblesActivos() || puedeVerPropiedad(propiedadId))
         && esImagenValida3MB();
 
       allow delete: if false;
@@ -131,13 +178,14 @@ service firebase.storage {
       allow read: if usuarioActivo()
         && (
           esAdministrador()
-          || (esSupervisor() && tienePermisoSistema('reportes.incidencias'))
+          || (tienePermisoSistema('reportes.incidencias') && puedeVerPropiedad(propiedadId))
           || (request.auth.uid == guardiaId && tienePermisoSistema('operacion.incidencias'))
         );
 
-      allow write: if esGuardia()
+      allow write: if operadorSeguridad()
         && tienePermisoSistema('operacion.incidencias')
         && request.auth.uid == guardiaId
+        && (!permisosFlexiblesActivos() || puedeVerPropiedad(propiedadId))
         && request.resource.size < 10 * 1024 * 1024
         && request.resource.contentType.matches('image/.*');
     }
@@ -148,8 +196,7 @@ service firebase.storage {
 
   allow create: if usuarioActivo()
     && (
-      (esGuardia() && tienePermisoSistema('operacion.asistencia'))
-      || esAsistencia()
+      ((esGuardia() || esAsistencia() || permisosFlexiblesActivos()) && tienePermisoSistema('operacion.asistencia'))
     )
     && request.auth.uid == operadorId
     && puedeVerPropiedad(propiedadId)

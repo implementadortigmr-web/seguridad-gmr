@@ -52,6 +52,9 @@ export default function RegistroAsistencia({
   profile,
   propiedad,
   onPendiente,
+  filtroCelular = false,
+  operacionPermitida = true,
+  dispositivoId = '',
 }) {
   const uid = profile?.id || profile?.uid || '';
   const mexico = esPropiedadMexico(propiedad);
@@ -82,6 +85,19 @@ export default function RegistroAsistencia({
   const feedback = useFeedback();
   const input = useRef(null);
   const pinInput = useRef(null);
+  const scopeRef = useRef({ filtroCelular, operacionPermitida, dispositivoId });
+  scopeRef.current = { filtroCelular, operacionPermitida, dispositivoId };
+
+  async function llamadaOperativa(nombre, data = {}) {
+    // Consultar una solicitud ya enviada es idempotente; no registra otra checada.
+    if (nombre === 'asistenciaConsultarSolicitud') return llamarAsistencia(nombre, data);
+    const scope = scopeRef.current;
+    if (!mounted.current) throw new Error('El registro ya no está abierto. Vuelve a seleccionar la propiedad.');
+    if (scope.filtroCelular && (!scope.operacionPermitida || !scope.dispositivoId)) {
+      throw new Error('Esta propiedad no está habilitada para este celular. Actualiza o contacta a Sistemas.');
+    }
+    return llamarAsistencia(nombre, scope.filtroCelular ? { ...data, dispositivoId: scope.dispositivoId } : data);
+  }
 
 
   useEffect(() => {
@@ -128,8 +144,8 @@ export default function RegistroAsistencia({
 
   useEffect(() => {
     draftRef.current = draft;
-    onPendiente?.(Boolean(draft || pendingShift));
-  }, [draft, pendingShift, onPendiente]);
+    if (!loading) onPendiente?.(Boolean(draft || pendingShift), draft?.propiedadId || '');
+  }, [draft, pendingShift, loading, onPendiente]);
 
   useEffect(() => {
     mounted.current = true;
@@ -269,14 +285,14 @@ export default function RegistroAsistencia({
   }
 
   async function cargarTurnosPendientes() {
-    if (mexico || !propiedad?.id) {
+    if (mexico || !propiedad?.id || !scopeRef.current.operacionPermitida) {
       setTurnosPendientes([]);
       return;
     }
 
     setLoadingTurnos(true);
     try {
-      const result = await llamarAsistencia('asistenciaListarTurnosPendientes', {
+      const result = await llamadaOperativa('asistenciaListarTurnosPendientes', {
         propiedadId: propiedad.id,
       });
       if (mounted.current) {
@@ -293,7 +309,7 @@ export default function RegistroAsistencia({
     if (!loading && !mexico) cargarTurnosPendientes();
     // Se recarga al cambiar de propiedad o terminar el arranque.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, mexico, propiedad.id]);
+  }, [loading, mexico, propiedad.id, operacionPermitida]);
 
   async function buscarClave(rawValue) {
     const codigo = String(rawValue || '')
@@ -331,7 +347,7 @@ export default function RegistroAsistencia({
         );
       }
 
-      const result = await llamarAsistencia(
+      const result = await llamadaOperativa(
         'asistenciaConsultarEmpleado',
         {
           clave: codigo,
@@ -340,6 +356,7 @@ export default function RegistroAsistencia({
         }
       );
 
+      if (!mounted.current || !scopeRef.current.operacionPermitida) return;
       if (result?.movimiento === 'resolver_pendiente' && result?.turnoPendiente) {
         setPendingShift({
           empleado: result.empleado,
@@ -381,14 +398,14 @@ export default function RegistroAsistencia({
           const solicitudId = crypto.randomUUID();
           let reapertura = null;
           try {
-            reapertura = await llamarAsistencia('asistenciaReabrirJornadaReciente', {
+            reapertura = await llamadaOperativa('asistenciaReabrirJornadaReciente', {
               solicitudId,
               empleadoId: result.empleado.id,
               propiedadId: propiedad.id,
               jornadaCerradaId: reciente.id,
             });
           } catch (reopenError) {
-            const existing = await llamarAsistencia('asistenciaConsultarSolicitud', { solicitudId }).catch(() => null);
+            const existing = await llamadaOperativa('asistenciaConsultarSolicitud', { solicitudId }).catch(() => null);
             if (existing?.confirmado && existing?.tipo === 'reapertura') {
               reapertura = { ...existing, jornadaReabierta: true };
             } else {
@@ -471,6 +488,7 @@ export default function RegistroAsistencia({
         cameraPending: false,
       };
 
+      if (!mounted.current || !scopeRef.current.operacionPermitida) return;
       await persist(next);
 
       setClave('');
@@ -654,7 +672,7 @@ export default function RegistroAsistencia({
 
 
   async function prepararSalidaPendiente() {
-    if (!pendingShift || busyRef.current) return;
+    if (!pendingShift || busyRef.current || !scopeRef.current.operacionPermitida) return;
     if (pendingShift.turno.propiedadId !== propiedad.id) {
       setError('La salida actual solo puede registrarse en la propiedad donde se abrió el turno.');
       return;
@@ -682,7 +700,7 @@ export default function RegistroAsistencia({
   }
 
   async function marcarSinSalidaYNuevaEntrada() {
-    if (!pendingShift || busyRef.current) return;
+    if (!pendingShift || busyRef.current || !scopeRef.current.operacionPermitida) return;
     busyRef.current = true;
     setBusy(true);
     setError('');
@@ -693,12 +711,12 @@ export default function RegistroAsistencia({
         const codigo = pendingShift.empleado.clave;
         const ok=await feedback.confirm({title:'Enviar turno a revision',message:'El turno anterior quedara sin salida y sin pago, pendiente de RH. Despues se prepara una entrada nueva; confirma identidad y fotografia.',confirmText:'Enviar a revision',type:'warning'});
         if(!ok)return;
-        await llamarAsistencia('asistenciaEnviarTurnoRevision',{solicitudId:crypto.randomUUID(),empleadoId:pendingShift.empleado.id,propiedadId:propiedad.id,jornadaPendienteId:pendingShift.turno.id});
+        await llamadaOperativa('asistenciaEnviarTurnoRevision',{solicitudId:crypto.randomUUID(),empleadoId:pendingShift.empleado.id,propiedadId:propiedad.id,jornadaPendienteId:pendingShift.turno.id});
         setPendingShift(null);busyRef.current=false;setBusy(false);
         await buscarClave(codigo);
         await cargarTurnosPendientes();return;
       }
-      const result = await llamarAsistencia('asistenciaResolverTurnoPendiente', {
+      const result = await llamadaOperativa('asistenciaResolverTurnoPendiente', {
         solicitudId: crypto.randomUUID(),
         empleadoId: pendingShift.empleado.id,
         propiedadId: propiedad.id,
@@ -718,6 +736,10 @@ export default function RegistroAsistencia({
   }
 
   async function confirmar() {
+    if (!scopeRef.current.operacionPermitida) {
+      setError('Esta propiedad ya no está habilitada para este celular. Consulta el borrador pendiente.');
+      return;
+    }
     if (!draft || busyRef.current) {
       return;
     }
@@ -764,7 +786,7 @@ export default function RegistroAsistencia({
       let result = null;
 
       const existing =
-        await llamarAsistencia(
+        await llamadaOperativa(
           'asistenciaConsultarSolicitud',
           {
             solicitudId:
@@ -804,7 +826,7 @@ export default function RegistroAsistencia({
         );
 
         result =
-          await llamarAsistencia(
+          await llamadaOperativa(
             'asistenciaRegistrarMovimiento',
             {
               solicitudId:
@@ -887,9 +909,9 @@ export default function RegistroAsistencia({
     setError('');
 
     try {
-      if (draft.enviada) {
+      if (draft.enviada || !scopeRef.current.operacionPermitida) {
         const result =
-          await llamarAsistencia(
+          await llamadaOperativa(
             'asistenciaConsultarSolicitud',
             {
               solicitudId:
@@ -899,6 +921,9 @@ export default function RegistroAsistencia({
 
         if (result?.confirmado) {
           setSuccess(result);
+        } else if (!scopeRef.current.operacionPermitida) {
+          const descartar = await feedback.confirm({ title: 'Borrador sin confirmar', message: 'El registro no aparece confirmado en el servidor. Puedes conservarlo hasta que vuelva a habilitarse esta propiedad o descartarlo. No se registrará una checada.', confirmText: 'Descartar borrador', cancelText: 'Conservar', type: 'warning' });
+          if (!descartar) return;
         }
       }
 
@@ -928,6 +953,16 @@ export default function RegistroAsistencia({
       </div>
     );
   }
+
+  if (!operacionPermitida) return (
+    <section className="asistencia-registro asistencia-registro-simple">
+      <p className="asistencia-note"><strong>{propiedad.nombre}</strong> · Esta propiedad no está habilitada en el celular. No se puede iniciar ni confirmar una nueva checada.</p>
+      {draft && <>
+        <p>Se conserva tu borrador. Puedes consultar si ya se confirmó o decidir descartarlo.</p>
+        <button type="button" className="secondary-button" onClick={cancelar} disabled={busy}>Consultar / cancelar borrador</button>
+      </>}
+    </section>
+  );
 
   return (
     <section className="asistencia-registro asistencia-registro-simple">

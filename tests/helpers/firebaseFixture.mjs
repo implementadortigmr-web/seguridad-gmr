@@ -5,6 +5,8 @@ import {createHash,randomBytes,scryptSync,timingSafeEqual} from 'node:crypto';
 import * as domain from '../../functions/asistenciaDomain.js';
 import * as permisos from '../../functions/perfilesAcceso.js';
 import * as operacion from '../../functions/operacionEventuales.js';
+import * as nomina from '../../functions/eventualesNomina.js';
+import * as pagos from '../../functions/pagosSemanales.js';
 export function fixture() {
   const docs=new Map(),objects=new Map();let clock=Date.parse('2026-10-26T15:00:00Z'),seq=0,queue=Promise.resolve();
   class Timestamp {constructor(ms){this.ms=ms;}toMillis(){return this.ms;}toDate(){return new Date(this.ms);}static now(){return new Timestamp(clock);}static fromMillis(ms){return new Timestamp(ms);}static fromDate(d){return new Timestamp(d.getTime());}}
@@ -19,10 +21,10 @@ export function fixture() {
     rows=rows.filter(s=>filters.every(([k,op,v])=>{const a=norm(value(s.data(),k)),b=norm(v);if(op==='==')return a===b;if(op==='>=')return a>=b;if(op==='<=')return a<=b;if(op==='<')return a<b;if(op==='>')return a>b;if(op==='in')return v.includes(a);if(op==='array-contains')return a?.includes(b);throw Error(`Unsupported query ${op}`);}));
     rows.sort((a,b)=>{for(const[k,d]of orders){const aa=norm(value(a.data(),k)),bb=norm(value(b.data(),k));if(aa!==bb)return (aa<bb?-1:1)*(d==='desc'?-1:1);}return 0;});rows=rows.slice(0,limit);return {docs:rows,size:rows.length,empty:!rows.length};}};}
   const db={doc,collection,runTransaction(fn){const op=queue.then(async()=>{const writes=[];const tx={get:async r=>{assert.equal(writes.length,0,'all reads before any write');return r._query?r.get():snap(r);},create:(r,v)=>{assert(!docs.has(r.path));writes.push(()=>docs.set(r.path,clone(v)));},set:(r,v,o)=>writes.push(()=>docs.set(r.path,o?.merge?{...docs.get(r.path),...clone(v)}:clone(v))),update:(r,v)=>{assert(docs.has(r.path));writes.push(()=>docs.set(r.path,{...docs.get(r.path),...clone(v)}));},delete:r=>writes.push(()=>docs.delete(r.path))};const result=await fn(tx);writes.forEach(w=>w());return result;});queue=op.catch(()=>{});return op;}};
-  const storage={bucket:()=>({file:path=>({exists:async()=>[objects.has(path)],getMetadata:async()=>{if(!objects.has(path))throw Error('missing object');return [objects.get(path).metadata];},download:async({start,end}={})=>{const b=objects.get(path).bytes;return [start===undefined?b:b.subarray(start,end+1)];},save:async(bytes,opts)=>{if(objects.has(path)&&opts.preconditionOpts?.ifGenerationMatch===0)throw Object.assign(Error('immutable'),{code:412});objects.set(path,{bytes:Buffer.from(bytes),opts,metadata:{...opts.metadata,size:String(bytes.length),generation:String(++seq)}});}})})};
+  const storage={bucket:()=>({file:path=>({exists:async()=>[objects.has(path)],delete:async()=>{objects.delete(path);},getMetadata:async()=>{if(!objects.has(path))throw Error('missing object');return [objects.get(path).metadata];},download:async({start,end}={})=>{const b=objects.get(path).bytes;return [start===undefined?b:b.subarray(start,end+1)];},save:async(bytes,opts)=>{if(objects.has(path)&&opts.preconditionOpts?.ifGenerationMatch===0)throw Object.assign(Error('immutable'),{code:412});objects.set(path,{bytes:Buffer.from(bytes),opts,metadata:{...opts.metadata,size:String(bytes.length),generation:String(++seq)}});}})})};
   let source=fs.readFileSync(new URL('../../functions/index.js',import.meta.url),'utf8').replace(/import[\s\S]*?from '[^']+';\n/g,'');
   const names=[...source.matchAll(/export const (\w+) = (?:endpoint|publicEndpoint)/g)].map(m=>m[1]);source=source.replaceAll('export const ','const ');
-  const deps={initializeApp:()=>{},getFirestore:()=>db,getAuth:()=>({}),getStorage:()=>storage,onCall:(_,fn)=>fn,onSchedule:(_,fn)=>fn,HttpsError,Timestamp,createHash,randomBytes,scryptSync,timingSafeEqual,...domain,...permisos,...operacion};
+  const deps={initializeApp:()=>{},getFirestore:()=>db,getAuth:()=>({}),getStorage:()=>storage,onCall:(_,fn)=>fn,onSchedule:(_,fn)=>fn,HttpsError,Timestamp,createHash,randomBytes,scryptSync,timingSafeEqual,...domain,...permisos,...operacion,...nomina,...pagos};
   const handlers=new Function(...Object.keys(deps),`${source}\nreturn {${names.join(',')}};`)(...Object.values(deps));
   docs.set('usuarios/admin',{rol:'administrador',nombre:'Admin prueba',activo:true,propiedadesPermitidas:['*']});
   docs.set('usuarios/guardia',{rol:'guardia',nombre:'Guardia prueba',activo:true,modulosPermitidos:['asistencia'],propiedadesPermitidas:['hrm']});
@@ -33,6 +35,6 @@ export function fixture() {
   docs.set('puestos/mesero',{nombre:'Mesero',tarifaHora:100,activo:true});docs.set('puestos/seguridad',{nombre:'Seguridad',tarifaHora:120,activo:true});
   docs.set('horarios/dia',{nombre:'Dia',horaInicio:'07:00',horaFin:'15:00',minutosDuracion:480,cruzaDia:false,activo:true});
   docs.set('asistenciaPersonal/carlos',{nombre:'Persona de prueba',clave:'EVGMR-TEST',tipo:'eventual',activo:true,puestoId:'mesero',puestoNombre:'Mesero',tarifaBase:100,tarifaPersonalizada:150,propiedadId:'hrm',propiedadesPermitidas:['hrm']});
-  const call=(name,data={},uid='admin')=>handlers[name]({auth:{uid},data});
+  const call=(name,data={},uid='admin',token={})=>handlers[name]({auth:{uid,token},data});
   return {docs,objects,call,Timestamp,advance:ms=>clock+=ms,setNow:ms=>clock=ms,clock:()=>clock,permisos};
 }

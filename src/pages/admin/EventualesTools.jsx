@@ -6,7 +6,7 @@ import { guardarPersonal } from '../../services/personasAdminService';
 import { listarSolicitudesEventuales, resolverSolicitudEventual } from '../../services/eventualesRegistroService';
 
 function norm(value = '') {
-  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
 function splitLine(line, delimiter) {
@@ -103,16 +103,17 @@ export default function EventualesTools({ propiedades = [], puestos = [], person
       const raw = parseText(text);
       if (!raw.length) throw new Error('No se encontraron personas en la lista.');
       if (raw.length > 100) throw new Error('Importa máximo 100 personas por operación.');
-      const existing = new Set(personas.map((p) => `${norm(p.nombre)}|${norm(p.telefono)}`));
+      const existing = new Set(personas.map(p => norm(p.nombre)));
       const result = raw.map((row) => {
         const job = activeJobs.find((p) => [norm(p.nombre), norm(p.id)].includes(norm(row.puesto)));
-        const property = { nombre: 'Todas las propiedades', ids: allPropertyIds };
-        const duplicate = existing.has(`${norm(row.nombre)}|${norm(row.telefono)}`);
+        const property = { nombre: 'Todas las propiedades permitidas', ids: allPropertyIds };
+        const duplicate = existing.has(norm(row.nombre));
+        existing.add(norm(row.nombre));
         const errors = [];
         if (!row.nombre) errors.push('Falta nombre');
         if (!job) errors.push('Puesto no encontrado');
         if (!allPropertyIds.length) errors.push('No hay propiedades operativas activas');
-        if (duplicate) errors.push('Posible duplicado');
+        if (duplicate) errors.push('Nombre ya registrado o repetido en la lista; busca la ficha existente.');
         return { ...row, job, property, duplicate, errors };
       });
       setPreview(result);

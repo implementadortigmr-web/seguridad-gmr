@@ -249,10 +249,11 @@ function renderCamposIncidencia(incidencia) {
   return <CampoDetalle label="Descripción" value={incidencia?.descripcion} />;
 }
 
+const SIN_PERMISOS_PROPIEDAD = [];
 export default function IncidenciasRevisionPanel({
   profile,
   propiedades = [],
-  permisosPropiedades = [],
+  permisosPropiedades = SIN_PERMISOS_PROPIEDAD,
 }) {
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
@@ -286,10 +287,10 @@ export default function IncidenciasRevisionPanel({
     return map;
   }, [propiedadesSafe]);
 
-  const permisosSafe = safeArray(permisosPropiedades).filter(Boolean);
+  const permisosSafe = useMemo(() => profile?.rol === "administrador" ? ["*"] : safeArray(permisosPropiedades).filter(Boolean), [profile?.rol, permisosPropiedades]);
 
   const incidenciasPermitidas = useMemo(() => {
-    if (!permisosSafe.length || permisosSafe.includes("*")) {
+    if (permisosSafe.includes("*")) {
       return safeArray(incidencias);
     }
 
@@ -414,7 +415,7 @@ export default function IncidenciasRevisionPanel({
     setMessage("");
 
     try {
-      const data = await listarIncidenciasAdmin();
+      const data = await listarIncidenciasAdmin(permisosSafe);
       setIncidencias(data);
     } catch (error) {
       console.error("Error cargando incidencias:", error);
@@ -431,7 +432,7 @@ export default function IncidenciasRevisionPanel({
 
   useEffect(() => {
     loadData();
-  }, []);
+  }, [permisosSafe]);
 
   useEffect(() => {
     if (!incidenciasFiltradas.length) {

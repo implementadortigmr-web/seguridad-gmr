@@ -1,8 +1,15 @@
 import RevisionJornadaModal from './RevisionJornadaModal';
 import { fechaSalidaTexto, revisionJornada } from '../../../../shared/operacionEventuales';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { FILTROS_RESUMEN_INICIALES, FILTROS_DETALLE_INICIALES, TAMANOS_PAGINA_EVENTUALES, opcionesPuestosEventuales, filtrarResumenEventuales, filtrarDetalleEventuales, paginarEventuales } from '../../../modules/asistencia/utils/filtrosEventuales';
+import './eventualesPagosFiltros.css';
 import {
   CalendarDays,
+  ChevronLeft,
+  ChevronRight,
+  Search,
+  RotateCcw,
+  ListFilter,
   Download,
   FileSpreadsheet,
   FileText,
@@ -20,6 +27,7 @@ import MessageBox from '../../../components/MessageBox';
 import { PERMISOS, tienePermiso } from '../../../../shared/perfilesAcceso';
 import {
   dinero,
+  prepararFilas,
   folioSolicitudEventuales,
   horaTexto,
   rangoSemanaISO,
@@ -70,27 +78,6 @@ async function cargarLogoDataUrl() {
   }
 }
 
-function prepararFilas(rows, people, programaciones = []) {
-  const personal = new Map((people || []).map((item) => [item.id, item]));
-  const programas = new Map((programaciones || []).map((item) => [item.id, item]));
-  return (rows || []).map((row) => {
-    const person = personal.get(row.empleadoId);
-    const programa = row.programacionId ? programas.get(row.programacionId) : null;
-    return {
-      ...row,
-      empleadoNombre: String(row.empleadoNombre || person?.nombre || '').toLocaleUpperCase('es-MX'),
-      area: row.area || person?.area || '',
-      puestoNombre: row.puestoNombre || person?.puestoNombre || programa?.puestoNombre || '',
-      tarifaHoraAplicada: Number(row.tarifaHoraAplicada ?? 0),
-      horarioIdPlanificado: row.horarioIdPlanificado || programa?.horarioId || '',
-      horarioNombrePlanificado: row.horarioNombrePlanificado || programa?.horarioNombre || '',
-      horaInicioPlanificada: row.horaInicioPlanificada || programa?.horaInicio || '',
-      horaFinPlanificada: row.horaFinPlanificada || programa?.horaFin || '',
-      minutosTurnoPlanificado: Number(row.minutosTurnoPlanificado || programa?.minutosDuracion || 0) || null,
-      cruzaDiaPlanificado: row.cruzaDiaPlanificado === true || programa?.cruzaDia === true,
-    };
-  });
-}
 
 async function pdfEventuales({ propiedad, rango, summary, control, folio }) {
   const { jsPDF } = await import('jspdf');
@@ -468,6 +455,26 @@ function descargarCsv({ propiedad, rango, summary, folio }) {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
+function PaginacionSemanal({ datos, onPage, onSize, unidad, totalGeneral }) {
+  return <div className="eventuales-pagebar">
+    <span role="status" aria-live="polite"><strong>{datos.desde}–{datos.hasta}</strong> de {datos.total} {unidad}{datos.total !== totalGeneral ? ` (${totalGeneral} en la semana)` : ''}</span>
+    <div className="eventuales-pagecontrols">
+      <label>Por página <select aria-label={`Cantidad de ${unidad} por página`} value={datos.pageSize} onChange={e => onSize(Number(e.target.value))}>{TAMANOS_PAGINA_EVENTUALES.map(size => <option key={size} value={size}>{size}</option>)}</select></label>
+      <button type="button" className="secondary-button" aria-label={`Página anterior de ${unidad}`} onClick={() => onPage(datos.pagina - 1)} disabled={datos.pagina <= 1}><ChevronLeft size={17}/></button>
+      <span className="eventuales-page-number">{datos.pagina} / {datos.paginas}</span>
+      <button type="button" className="secondary-button" aria-label={`Página siguiente de ${unidad}`} onClick={() => onPage(datos.pagina + 1)} disabled={datos.pagina >= datos.paginas}><ChevronRight size={17}/></button>
+    </div>
+  </div>;
+}
+
+function BuscarEventual({ value, onChange, label }) {
+  return <label className="eventuales-search-field">{label}<span className="eventuales-search-input"><Search size={17} aria-hidden="true"/><input value={value} onChange={e => onChange(e.target.value)} placeholder="Nombre o clave QR..." /></span></label>;
+}
+
+function FiltroPuesto({ value, onChange, opciones }) {
+  return <label>Puesto<select value={value} onChange={e => onChange(e.target.value)}><option value="">Todos los puestos</option>{opciones.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}</select></label>;
+}
+
 export default function ReporteSemanalEventuales({ propiedad }) {
   const { profile } = useAuth();
   const [weekValue, setWeekValue] = useState(() => semanaISOActual());
@@ -479,7 +486,13 @@ export default function ReporteSemanalEventuales({ propiedad }) {
   const [control, setControl] = useState({ solicitado: '', pagado: '', comentarios: '' });
   const [refreshKey, setRefreshKey] = useState(0);
   const [editor,setEditor]=useState(null);
-  const [soloRevision,setSoloRevision]=useState(false);
+  const [filtrosResumen, setFiltrosResumen] = useState({ ...FILTROS_RESUMEN_INICIALES });
+  const [filtrosDetalle, setFiltrosDetalle] = useState({ ...FILTROS_DETALLE_INICIALES });
+  const [paginaResumen, setPaginaResumen] = useState(1);
+  const [paginaDetalle, setPaginaDetalle] = useState(1);
+  const [tamanoResumen, setTamanoResumen] = useState(10);
+  const [tamanoDetalle, setTamanoDetalle] = useState(25);
+  const detalleRef = useRef(null);
   const [limiteHoras,setLimiteHoras]=useState(16);
 
   const puedeResolverTurnos = profile?.rol === 'administrador'
@@ -489,6 +502,31 @@ export default function ReporteSemanalEventuales({ propiedad }) {
   const folio = useMemo(() => folioSolicitudEventuales(propiedad, rango), [propiedad, rango]);
   const preparedRows = useMemo(() => prepararFilas(rows, people, programaciones).map(r=>({...r,limiteRevisionHoras:r.limiteRevisionHoras || limiteHoras})), [rows, people, programaciones, limiteHoras]);
   const summary = useMemo(() => resumirSemanaEventuales(preparedRows, rango), [preparedRows, rango]);
+  const puestosFiltro = useMemo(() => opcionesPuestosEventuales(summary.personas), [summary]);
+  const resumenFiltrado = useMemo(() => filtrarResumenEventuales(summary.personas, filtrosResumen), [summary, filtrosResumen]);
+  const detalleFiltrado = useMemo(() => filtrarDetalleEventuales(summary.personas, filtrosDetalle), [summary, filtrosDetalle]);
+  const totalJornadas = useMemo(() => summary.personas.reduce((total,p) => total + p.jornadas.length,0), [summary]);
+  const resumenPagina = paginarEventuales(resumenFiltrado, paginaResumen, tamanoResumen);
+  const detallePagina = paginarEventuales(detalleFiltrado, paginaDetalle, tamanoDetalle);
+  const personaDetalle = summary.personas.find(p => p.id === filtrosDetalle.personaId);
+  const hayFiltrosResumen = Object.values(filtrosResumen).some(Boolean);
+  const hayFiltrosDetalle = Object.entries(filtrosDetalle).some(([k,v]) => k !== 'orden' ? Boolean(v) : v !== 'nombre');
+
+  function cambiarFiltroResumen(key, value) { setFiltrosResumen(old => ({ ...old, [key]: value })); setPaginaResumen(1); }
+  function cambiarFiltroDetalle(key, value) { setFiltrosDetalle(old => ({ ...old, [key]: value })); setPaginaDetalle(1); }
+  function limpiarResumen() { setFiltrosResumen({ ...FILTROS_RESUMEN_INICIALES }); setPaginaResumen(1); }
+  function limpiarDetalle() { setFiltrosDetalle({ ...FILTROS_DETALLE_INICIALES }); setPaginaDetalle(1); }
+  function verPersona(persona) {
+    setFiltrosDetalle({ ...FILTROS_DETALLE_INICIALES, personaId: persona.id });
+    setPaginaDetalle(1);
+    detalleRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  function cambiarSemana(value) {
+    if (value === weekValue) return;
+    setWeekValue(value); setControl({ solicitado: '', pagado: '', comentarios: '' });
+    limpiarResumen(); limpiarDetalle();
+  }
+
 
   useEffect(() => {
     let alive = true;
@@ -549,14 +587,14 @@ export default function ReporteSemanalEventuales({ propiedad }) {
       <div className="weekly-report-toolbar">
         <label>
           Semana
-          <input type="week" value={weekValue} onChange={(e) => { setWeekValue(e.target.value); setControl({ solicitado: '', pagado: '', comentarios: '' }); }} />
+          <input type="week" value={weekValue} onChange={(e) => cambiarSemana(e.target.value)} />
         </label>
         <div className="weekly-folio">
           <span>Folio</span>
           <strong>{folio}</strong>
           <small>{rango.desde} a {rango.hasta}</small>
         </div>
-        <button type="button" className="secondary-button" onClick={() => setWeekValue(semanaISOActual())}>
+        <button type="button" className="secondary-button" onClick={() => cambiarSemana(semanaISOActual())}>
           <RefreshCcw size={16} /> Semana actual
         </button>
       </div>
@@ -575,8 +613,17 @@ export default function ReporteSemanalEventuales({ propiedad }) {
             <div className={summary.totals.pendientes ? 'warning' : ''}><span>Turnos pendientes</span><strong>{summary.totals.pendientes}</strong></div>
           </div>
 
-          <div className="weekly-table-wrap">
-            <table className="weekly-table">
+          <section className="eventuales-resumen-section" aria-label="Resumen semanal">
+          <div className="eventuales-table-heading"><div><h3>Resumen semanal por eventual</h3><p>Selecciona un nombre para consultar sus jornadas.</p></div><span className="eventuales-count">{summary.personas.length} eventuales</span></div>
+          <div className="eventuales-filter-panel">
+            <BuscarEventual label="Buscar eventual" value={filtrosResumen.busqueda} onChange={v => cambiarFiltroResumen('busqueda', v)} />
+            <FiltroPuesto opciones={puestosFiltro} value={filtrosResumen.puesto} onChange={v => cambiarFiltroResumen('puesto', v)} />
+            <label>Estado<select value={filtrosResumen.estado} onChange={e => cambiarFiltroResumen('estado', e.target.value)}><option value="">Todos los estados</option><option value="pendientes">Con pendientes</option><option value="sin_pendientes">Sin pendientes</option></select></label>
+            <button type="button" className="secondary-button eventuales-clear" onClick={limpiarResumen} disabled={!hayFiltrosResumen}><RotateCcw size={16}/> Limpiar</button>
+          </div>
+          {hayFiltrosResumen && <p className="eventuales-filter-note">Solo cambia la vista. El total general y los documentos corresponden a toda la semana.</p>}
+          <div className="weekly-table-wrap eventuales-scroll-table">
+            <table className="weekly-table eventuales-sticky-name">
               <thead>
                 <tr>
                   <th>Eventual</th>
@@ -590,9 +637,9 @@ export default function ReporteSemanalEventuales({ propiedad }) {
                 </tr>
               </thead>
               <tbody>
-                {summary.personas.map((p) => (
-                  <tr key={p.id}>
-                    <td><strong>{p.nombre}</strong></td>
+                {resumenPagina.rows.map((p) => (
+                  <tr key={p.id} className={p.id === filtrosDetalle.personaId ? 'eventuales-selected-person' : ''}>
+                    <td><button type="button" className="eventuales-person-link" onClick={() => verPersona(p)} title={`Consultar jornadas de ${p.nombre}`}>{p.nombre}</button></td>
                     <td>{p.puesto}</td>
                     <td>{p.dias}</td>
                     {rango.dias.map((d) => <td key={d}>{p.fechas[d] ? dinero(p.fechas[d]) : '-'}</td>)}
@@ -602,14 +649,14 @@ export default function ReporteSemanalEventuales({ propiedad }) {
                     <td>{p.pendientes ? <span className="weekly-pending">{p.pendientes} pendiente(s)</span> : <span className="weekly-ok">Sin pendientes</span>}</td>
                   </tr>
                 ))}
-                {!summary.personas.length && (
-                  <tr><td colSpan={14} className="weekly-empty">No hay jornadas de eventuales para esta semana.</td></tr>
+                {!resumenPagina.rows.length && (
+                  <tr><td colSpan={14} className="weekly-empty">{summary.personas.length ? 'No hay eventuales que coincidan con los filtros.' : 'No hay jornadas de eventuales para esta semana.'}</td></tr>
                 )}
               </tbody>
               {summary.personas.length > 0 && (
                 <tfoot>
                   <tr>
-                    <th colSpan={2}>TOTAL GENERAL</th>
+                    <th colSpan={2}>TOTAL GENERAL {hayFiltrosResumen ? "(SEMANA COMPLETA)" : ""}</th>
                     <th>{summary.totals.dias}</th>
                     {rango.dias.map((d) => <th key={d}>{summary.totals.fechas[d] ? dinero(summary.totals.fechas[d]) : '-'}</th>)}
                     <th>{dinero(summary.totals.pagoNormal)}</th>
@@ -621,6 +668,9 @@ export default function ReporteSemanalEventuales({ propiedad }) {
               )}
             </table>
           </div>
+
+          <PaginacionSemanal datos={resumenPagina} unidad="personas" totalGeneral={summary.personas.length} onPage={setPaginaResumen} onSize={size => { setTamanoResumen(size); setPaginaResumen(1); }} />
+          </section>
 
           <div className="weekly-control-grid">
             <div className="weekly-control-card">
@@ -647,20 +697,29 @@ export default function ReporteSemanalEventuales({ propiedad }) {
             </button>
           </div>
 
-          <section className="weekly-detail-card">
-            <h3>Detalle de registros</h3>
-            <div className="weekly-actions">
-              <label className="gmr-revision-filter"><input type="checkbox" checked={soloRevision} onChange={e=>setSoloRevision(e.target.checked)}/>Solo jornadas en revision</label>
+          <section className="weekly-detail-card eventuales-detail-section" ref={detalleRef}>
+            <div className="eventuales-table-heading"><div><h3>Detalle de registros</h3><p>Turno programado, checadas y revisión de jornadas.</p></div><span className="eventuales-count">{totalJornadas} jornadas</span></div>
+            {filtrosDetalle.personaId && <div className="eventuales-person-selection"><span>Consultando: <strong>{personaDetalle?.nombre || 'Eventual seleccionado'}</strong></span><button type="button" className="secondary-button" onClick={() => cambiarFiltroDetalle('personaId', '')}>Ver todos</button></div>}
+            <div className="eventuales-filter-panel eventuales-detail-filters">
+              <BuscarEventual label="Buscar en registros" value={filtrosDetalle.busqueda} onChange={v => cambiarFiltroDetalle('busqueda', v)} />
+              <FiltroPuesto opciones={puestosFiltro} value={filtrosDetalle.puesto} onChange={v => cambiarFiltroDetalle('puesto', v)} />
+              <label>Fecha<select value={filtrosDetalle.fecha} onChange={e => cambiarFiltroDetalle('fecha', e.target.value)}><option value="">Toda la semana</option>{rango.dias.map(d => <option key={d} value={d}>{fechaCorta(d)}</option>)}</select></label>
+              <label>Estado<select value={filtrosDetalle.estado} onChange={e => cambiarFiltroDetalle('estado', e.target.value)}><option value="">Todos los estados</option><option value="pendientes">Todas las jornadas pendientes</option><option value="revision">En revisión</option><option value="abierta">Turno abierto</option><option value="salida_pendiente">Salida pendiente</option><option value="sin_salida">Sin salida registrada</option><option value="completa">Completo</option><option value="corregida">Corregido</option><option value="otro">Otro</option></select></label>
+              <label>Ordenar por<select value={filtrosDetalle.orden} onChange={e => cambiarFiltroDetalle('orden', e.target.value)}><option value="nombre">Nombre</option><option value="reciente">Fecha más reciente</option><option value="antiguo">Fecha más antigua</option></select></label>
+              <button type="button" className="secondary-button eventuales-clear" onClick={limpiarDetalle} disabled={!hayFiltrosDetalle}><RotateCcw size={16}/> Limpiar</button>
+            </div>
+            <div className="weekly-actions eventuales-detail-actions">
+              <button type="button" className={filtrosDetalle.estado === 'revision' ? 'eventuales-active-filter' : ''} aria-pressed={filtrosDetalle.estado === 'revision'} onClick={() => cambiarFiltroDetalle('estado', filtrosDetalle.estado === 'revision' ? '' : 'revision')}><ListFilter size={16}/> Solo jornadas en revisión</button>
               {puedeResolverTurnos && <button type="button" onClick={()=>setEditor({jornada:null})}>Agregar jornada manual con respaldo</button>}
               <button type="button" onClick={()=>setRefreshKey(v=>v+1)}>Actualizar registros</button>
             </div>
             <p className="muted">A partir de {limiteHoras} horas se requiere revision. Las jornadas en revision no se incluyen en el total pagable. El documento y las horas originales se conservan.</p>
-            <div className="weekly-table-wrap">
-              <table className="weekly-table compact">
+            <div className="weekly-table-wrap eventuales-scroll-table">
+              <table className="weekly-table compact eventuales-sticky-name">
                 <thead><tr><th>Empleado</th><th>Puesto</th><th>Fecha</th><th>Turno programado</th><th>Horas turno</th><th>Entrada</th><th>Salida</th><th>Fecha salida</th><th>Horas pagables</th><th>Normales</th><th>Extra</th><th>Tarifa</th><th>Pago</th><th>Estado</th>{puedeResolverTurnos && <th>Acción</th>}</tr></thead>
                 <tbody>
-                  {soloRevision && !preparedRows.some(j=>revisionJornada(j).requiereRevision) && <tr><td colSpan={puedeResolverTurnos?15:14}>No hay jornadas en revision en este periodo.</td></tr>}
-                  {summary.personas.flatMap((p) => p.jornadas.filter(j=>!soloRevision || revisionJornada(j).requiereRevision).map((j) => {
+                  {!detallePagina.rows.length && <tr><td colSpan={puedeResolverTurnos?15:14} className="weekly-empty">{totalJornadas ? 'No hay jornadas que coincidan con los filtros.' : 'No hay registros en esta semana.'}</td></tr>}
+                  {detallePagina.rows.map(({ persona:p, jornada:j }) => {
                     const c = j.calculoPago;
                     return (
                       <tr key={j.id || `${p.id}-${j.fechaJornada}-${j.entradaEn}`}>
@@ -685,10 +744,11 @@ export default function ReporteSemanalEventuales({ propiedad }) {
                         )}
                       </tr>
                     );
-                  }))}
+                  })}
                 </tbody>
               </table>
             </div>
+            <PaginacionSemanal datos={detallePagina} unidad="jornadas" totalGeneral={totalJornadas} onPage={setPaginaDetalle} onSize={size => { setTamanoDetalle(size); setPaginaDetalle(1); }} />
           </section>
         </>
       )}

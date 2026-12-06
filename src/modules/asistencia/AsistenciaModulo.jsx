@@ -19,6 +19,7 @@ import {
   mensajeAsistencia,
 } from './services/asistenciaService';
 import { leerBorrador } from './services/borradorService';
+import { propiedadRecorridoPermitida } from '../../../shared/restriccionRecorridosDispositivo';
 import './asistencia.css';
 
 const RegistroAsistencia = lazy(() =>
@@ -41,6 +42,11 @@ function esMexico(propiedad) {
 
 export default function AsistenciaModulo({
   soloMexico = false,
+  filtroCelular = false,
+  configuracionValidada = true,
+  propiedadesCelular = [],
+  dispositivoId = '',
+  onActualizarCelular,
 }) {
   const { profile } = useAuth();
 
@@ -53,7 +59,7 @@ export default function AsistenciaModulo({
 
   const modoMexico =
     soloMexico ||
-    profile?.rol === 'asistencia';
+    ['asistencia', 'nominas'].includes(profile?.rol);
 
   const [properties, setProperties] =
     useState([]);
@@ -72,23 +78,21 @@ export default function AsistenciaModulo({
 
   const [pending, setPending] =
     useState(false);
+  const [borradorPropiedadId, setBorradorPropiedadId] = useState('');
+  const handlePending = useCallback((value, draftPropertyId) => {
+    setPending(value);
+    // Cleanup de un componente no significa que se haya borrado su borrador.
+    if (draftPropertyId !== undefined) setBorradorPropiedadId(draftPropertyId);
+  }, []);
 
   const uid =
     profile?.id || profile?.uid;
 
-  const visibleProperties = useMemo(
-    () => {
-      if (modoMexico) {
-        return properties.filter(esMexico);
-      }
-
-      return properties.filter(
-        (property) =>
-          !esMexico(property)
-      );
-    },
-    [properties, modoMexico]
-  );
+  const baseProperties = useMemo(() => modoMexico ? properties.filter(esMexico)
+    : properties.filter(property => !esMexico(property)), [properties, modoMexico]);
+  const visibleProperties = useMemo(() => !filtroCelular ? baseProperties
+    : !configuracionValidada ? [] : baseProperties.filter(property => propiedadRecorridoPermitida(propiedadesCelular, property.id)),
+    [baseProperties, filtroCelular, configuracionValidada, propiedadesCelular]);
 
   const cargar = useCallback(
     async () => {
@@ -107,6 +111,7 @@ export default function AsistenciaModulo({
             : null;
 
         setProperties(items);
+        setBorradorPropiedadId(draft?.propiedadId || '');
 
         const allowed = modoMexico
           ? items.filter(esMexico)
@@ -184,11 +189,12 @@ export default function AsistenciaModulo({
     );
   }
 
-  const propiedad =
-    visibleProperties.find(
-      (property) =>
-        property.id === selected
-    );
+  // Si se cambió el filtro con un borrador existente, se permite recuperarlo
+  // o cancelarlo explícitamente, pero no generar una checada nueva fuera del filtro.
+  const propiedad = baseProperties.find(property => property.id === borradorPropiedadId)
+    || visibleProperties.find(property => property.id === selected)
+    || (visibleProperties.length === 1 ? visibleProperties[0] : null);
+  const operacionPermitida = Boolean(propiedad && visibleProperties.some(item => item.id === propiedad.id));
 
   return (
     <div
@@ -209,7 +215,7 @@ export default function AsistenciaModulo({
 
           <button
             type="button"
-            onClick={cargar}
+            onClick={() => { onActualizarCelular?.(); cargar(); }}
             disabled={
               loading ||
               refreshing ||
@@ -272,12 +278,20 @@ export default function AsistenciaModulo({
           ) : null}
 
           {propiedad ? (
+            <>
+            {!modoMexico && operacionPermitida && visibleProperties.length === 1 && <p className="asistencia-note"><MapPin size={16} /> <strong>{propiedad.nombre}</strong></p>}
             <RegistroAsistencia
               key={`${uid}:${propiedad.id}`}
               profile={profile}
               propiedad={propiedad}
-              onPendiente={setPending}
+              filtroCelular={filtroCelular}
+              operacionPermitida={operacionPermitida}
+              dispositivoId={dispositivoId}
+              onPendiente={handlePending}
             />
+            </>
+          ) : filtroCelular && !configuracionValidada ? (
+            <p className="asistencia-note">Conéctate a internet y pulsa Actualizar para validar este celular.</p>
           ) : visibleProperties.length >
             1 ? (
             <p className="asistencia-note">
@@ -285,7 +299,7 @@ export default function AsistenciaModulo({
             </p>
           ) : (
             <p className="asistencia-note">
-              No hay propiedades disponibles para este perfil.
+              No hay propiedades disponibles para este usuario y celular.
             </p>
           )}
         </Suspense>

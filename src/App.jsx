@@ -4,7 +4,7 @@ import { Capacitor } from '@capacitor/core';
 import { ShieldCheck } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import MessageBox from './components/MessageBox';
-import { routeForRole } from './utils/roles';
+import { routeForProfile } from './utils/roles';
 import LoginPage from './pages/LoginPage';
 const GuardiaDashboard = lazy(() => import('./pages/guardia/GuardiaDashboard'));
 const SupervisorDashboard = lazy(() => import('./pages/SupervisorDashboard'));
@@ -18,10 +18,7 @@ const RegistroEventualPage = lazy(() => import('./pages/public/RegistroEventualP
 function LoadingPage() {
   return <main className="loading-page"><ShieldCheck size={44} /><div className="spinner-ring" /><p>Validando acceso...</p></main>;
 }
-function platformAllows(profile) {
-  const allowed = Capacitor.isNativePlatform() ? ['guardia', 'asistencia'] : ['administrador', 'supervisor', 'rh', 'solicitante', 'nominas'];
-  return allowed.includes(profile?.rol);
-}
+function platformRoute(profile) { return routeForProfile(profile, Capacitor.isNativePlatform()); }
 function AccesoNoDisponible() {
   const { logout } = useAuth();
   const [error, setError] = useState('');
@@ -34,22 +31,24 @@ function AccesoNoDisponible() {
     finally { setBusy(false); }
   }
   return <main className="loading-page"><ShieldCheck size={40} /><h2>Acceso no disponible aqui</h2>
-    <p>{Capacitor.isNativePlatform() ? 'Administracion y supervision se usan desde el portal web.' : 'La cuenta de guardia o Asistencia se usa desde la APK.'}</p>
+    <p>{Capacitor.isNativePlatform() ? 'Tu cuenta no tiene permisos de operación en la APK. Contacta a Administración.' : 'Tu cuenta no tiene permisos para el portal web. Contacta a Administración.'}</p>
     {error && <MessageBox type="error">{error}</MessageBox>}<button type="button" className="secondary-button" onClick={salir} disabled={busy}>Cerrar sesion y cambiar de cuenta</button></main>;
 }
 function Home() {
   const { profile, loading } = useAuth();
   if (loading) return <LoadingPage />;
   if (!profile) return <LoginPage mode={Capacitor.isNativePlatform() ? 'guardia' : 'admin'} />;
-  if (!platformAllows(profile)) return <AccesoNoDisponible />;
-  return <Navigate to={routeForRole(profile.rol)} replace />;
+  const destino = platformRoute(profile);
+  if (!destino) return <AccesoNoDisponible />;
+  return <Navigate to={destino} replace />;
 }
-function ProtectedRoute({ allowedRoles, children }) {
+function ProtectedRoute({ path, children }) {
   const { profile, loading } = useAuth();
   if (loading) return <LoadingPage />;
   if (!profile) return <Navigate to="/" replace />;
-  if (!platformAllows(profile)) return <AccesoNoDisponible />;
-  if (!allowedRoles.includes(profile.rol)) return <Navigate to={routeForRole(profile.rol)} replace />;
+  const destino = platformRoute(profile);
+  if (!destino) return <AccesoNoDisponible />;
+  if (destino !== path) return <Navigate to={destino} replace />;
   return children;
 }
 function AppRoutes() {
@@ -58,13 +57,14 @@ function AppRoutes() {
     <Route path="/" element={<Home />} />
     <Route path="/admin-login" element={<Home />} />
     <Route path="/login" element={<Home />} />
-    <Route path="/admin" element={<ProtectedRoute allowedRoles={['administrador']}><AdminDashboard /></ProtectedRoute>} />
-    <Route path="/supervisor" element={<ProtectedRoute allowedRoles={['supervisor']}><SupervisorDashboard /></ProtectedRoute>} />
-    <Route path="/rh" element={<ProtectedRoute allowedRoles={['rh']}><RHDashboard /></ProtectedRoute>} />
-    <Route path="/solicitudes-personal" element={<ProtectedRoute allowedRoles={['solicitante']}><SolicitudesPersonalDashboard /></ProtectedRoute>} />
-    <Route path="/nominas" element={<ProtectedRoute allowedRoles={['nominas']}><NominasDashboard /></ProtectedRoute>} />
-    <Route path="/guardia" element={<ProtectedRoute allowedRoles={['guardia']}><GuardiaDashboard /></ProtectedRoute>} />
-    <Route path="/asistencia" element={<ProtectedRoute allowedRoles={['asistencia']}><Suspense fallback={<LoadingPage />}><AsistenciaDashboard /></Suspense></ProtectedRoute>} />
+    <Route path="/admin" element={<ProtectedRoute path="/admin" allowedRoles={['administrador']}><AdminDashboard /></ProtectedRoute>} />
+    <Route path="/supervisor" element={<ProtectedRoute path="/supervisor" allowedRoles={['supervisor']}><SupervisorDashboard /></ProtectedRoute>} />
+    <Route path="/rh" element={<ProtectedRoute path="/rh" allowedRoles={['rh']}><RHDashboard /></ProtectedRoute>} />
+    <Route path="/solicitudes-personal" element={<ProtectedRoute path="/solicitudes-personal" allowedRoles={['solicitante']}><SolicitudesPersonalDashboard /></ProtectedRoute>} />
+    <Route path="/nominas" element={<ProtectedRoute path="/nominas" allowedRoles={['nominas']}><NominasDashboard /></ProtectedRoute>} />
+    <Route path="/guardia" element={<ProtectedRoute path="/guardia" allowedRoles={['guardia']}><GuardiaDashboard /></ProtectedRoute>} />
+    <Route path="/asistencia" element={<ProtectedRoute path="/asistencia" allowedRoles={['asistencia']}><Suspense fallback={<LoadingPage />}><AsistenciaDashboard /></Suspense></ProtectedRoute>} />
+    <Route path="/portal" element={<ProtectedRoute path="/portal"><RHDashboard flexible /></ProtectedRoute>} />
     <Route path="*" element={<Navigate to="/" replace />} />
   </Routes>;
 }
