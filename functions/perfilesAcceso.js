@@ -12,6 +12,7 @@ export const PERMISOS = {
   PREPARAR_PAGOS_EVENTUALES: 'pagos.preparar_eventuales',
   VALIDAR_PAGOS_EVENTUALES: 'pagos.validar_eventuales',
   CONSULTAR_PAGOS_EVENTUALES: 'pagos.consultar_eventuales',
+  CONSULTAR_RH_VAN: 'pagos.consultar_rh_van',
   CAPTURAR_IDENTIFICACION: 'expedientes.capturar_ine',
   CONSULTAR_IDENTIFICACION: 'expedientes.consultar_ine',
   REPORTES_PRACTICANTES: 'reportes.practicantes',
@@ -27,6 +28,7 @@ export const CATALOGO_PERMISOS = [
   { value: PERMISOS.PREPARAR_PAGOS_EVENTUALES, label: 'Preparar y enviar pagos semanales de Eventuales', grupo: 'Validación de pagos' },
   { value: PERMISOS.VALIDAR_PAGOS_EVENTUALES, label: 'Autorizar o devolver pagos semanales de Eventuales', grupo: 'Validación de pagos' },
   { value: PERMISOS.CONSULTAR_PAGOS_EVENTUALES, label: 'Consultar autorizaciones de pagos de Eventuales', grupo: 'Validación de pagos' },
+  { value: PERMISOS.CONSULTAR_RH_VAN, label: 'Consultar pagos semanales en RH Van', grupo: 'RH Van' },
   { value: PERMISOS.ADMINISTRAR_PERSONAL, label: 'Administrar Eventuales y Practicantes', grupo: 'Asistencia / RH' },
   { value: PERMISOS.ADMINISTRAR_PUESTOS, label: 'Crear y modificar puestos y tarifas', grupo: 'Asistencia / RH' },
   { value: PERMISOS.ADMINISTRAR_HORARIOS, label: 'Crear y modificar horarios', grupo: 'Planeación de personal' },
@@ -49,6 +51,7 @@ export const PERMISOS_MAXIMOS_ROL = {
   administrador: ['*'],
   validador_pagos: [PERMISOS.VALIDAR_PAGOS_EVENTUALES],
   tesoreria: [PERMISOS.CONSULTAR_PAGOS_EVENTUALES, PERMISOS.CONSULTAR_IDENTIFICACION],
+  rh_van: [PERMISOS.CONSULTAR_RH_VAN],
   supervisor: [
     PERMISOS.REPORTES_RECORRIDOS,
     PERMISOS.REPORTES_INCIDENCIAS,
@@ -82,7 +85,8 @@ export function permisosPermitidosParaRol(rol) {
 }
 
 export const PERMISOS_APK = [PERMISOS.OPERAR_RECORRIDOS, PERMISOS.OPERAR_INCIDENCIAS, PERMISOS.OPERAR_ASISTENCIA];
-export const PERMISOS_PORTAL = CATALOGO_PERMISOS.map(p => p.value).filter(p => !PERMISOS_APK.includes(p));
+export const PERMISOS_PORTAL = CATALOGO_PERMISOS.map(p => p.value)
+  .filter(p => p !== PERMISOS.CONSULTAR_RH_VAN && !PERMISOS_APK.includes(p));
 
 export function tienePermisosFlexibles(user = {}) {
   return user?.permisosFlexibles === true && Array.isArray(user?.permisosSistema)
@@ -91,7 +95,9 @@ export function tienePermisosFlexibles(user = {}) {
 
 export function permisosAsignablesParaRol(rol) {
   if (!Object.hasOwn(PERMISOS_MAXIMOS_ROL, rol)) return [];
+  if (rol === 'rh_van') return permisosPermitidosParaRol(rol);
   return rol === 'administrador' ? ['*'] : CATALOGO_PERMISOS.map(p => p.value).filter(p =>
+    p !== PERMISOS.CONSULTAR_RH_VAN &&
     (p !== PERMISOS.CAPTURAR_IDENTIFICACION || rol === 'rh') &&
     (p !== PERMISOS.CONSULTAR_IDENTIFICACION || rol === 'tesoreria'));
 }
@@ -104,6 +110,7 @@ export function puedeOperarAPK(user = {}, permiso) {
 
 
 export const PERFILES_ACCESO = [
+  { value: 'rh_van', label: 'RH Van', rol: 'rh_van', asistencia: false, permisos: [PERMISOS.CONSULTAR_RH_VAN] },
   { value: 'tesoreria', label: 'Tesorería de Eventuales', rol: 'tesoreria', asistencia: false, permisos: [PERMISOS.CONSULTAR_PAGOS_EVENTUALES, PERMISOS.CONSULTAR_IDENTIFICACION] },
   { value: 'validador_pagos', label: 'Validador de pagos de Eventuales', rol: 'validador_pagos', asistencia: false, permisos: [PERMISOS.VALIDAR_PAGOS_EVENTUALES] },
   {
@@ -229,6 +236,7 @@ export function identificarPerfilAcceso(user = {}) {
   if (user?.rol === 'administrador') return 'administrador';
   if (user?.rol === 'solicitante') return 'solicitante_personal';
   if (user?.rol === 'rh') return 'rh';
+  if (user?.rol === 'rh_van') return 'rh_van';
   if (user?.rol === 'nominas') return 'nominas';
   if (user?.rol === 'tesoreria') return 'tesoreria';
   if (user?.rol === 'validador_pagos') return 'validador_pagos';
@@ -307,6 +315,11 @@ export function passwordCuentaMexico(value) {
 // Explicit grant: existing RH accounts keep their previous permissions until Admin enables preparation.
 export function puedeConsultarPagosEventuales(user = {}) {
   return user?.activo === true && [PERMISOS.PREPARAR_PAGOS_EVENTUALES, PERMISOS.VALIDAR_PAGOS_EVENTUALES, PERMISOS.CONSULTAR_PAGOS_EVENTUALES].some(p => tienePermiso(user, p));
+}
+
+export function puedeConsultarRhVan(user = {}) {
+  return user?.activo === true && user.rol === 'rh_van'
+    && tienePermiso(user, PERMISOS.CONSULTAR_RH_VAN);
 }
 
 // Los permisos confidenciales son excepciones al catálogo flexible general.

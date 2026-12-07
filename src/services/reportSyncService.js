@@ -1,7 +1,6 @@
 import {
   doc,
   serverTimestamp,
-  setDoc,
   Timestamp,
   writeBatch,
 } from "firebase/firestore";
@@ -41,7 +40,7 @@ function limpiarObjeto(objeto = {}) {
 }
 
 function quitarFotoLocal(evidencia = {}) {
-  const { foto, ...resto } = evidencia;
+  const { foto, avanceFoto, avanceMiniatura, ...resto } = evidencia;
   return resto;
 }
 
@@ -61,7 +60,9 @@ async function procesarConLimite(items, limite, tarea) {
     }
   );
 
-  await Promise.all(trabajadores);
+  const completados = await Promise.allSettled(trabajadores);
+  const fallo = completados.find((resultado) => resultado.status === "rejected");
+  if (fallo) throw fallo.reason;
 
   return resultados;
 }
@@ -73,7 +74,7 @@ function obtenerIdEvidencia(evidencia, index) {
   );
 }
 
-function prepararEjecucion(ejecucion = {}, totalEvidencias = 0) {
+function prepararEjecucion(ejecucion, totalEvidencias, totalFotos) {
   return limpiarObjeto({
     ...ejecucion,
 
@@ -88,7 +89,7 @@ function prepararEjecucion(ejecucion = {}, totalEvidencias = 0) {
     sincronizado: true,
 
     totalEvidencias,
-    totalFotos: totalEvidencias,
+    totalFotos,
   });
 }
 
@@ -173,12 +174,6 @@ export async function subirRecorridoConFotos({
 
   const ejecucionRef = doc(db, COLLECTION_EJECUCIONES, ejecucion.id);
 
-  await setDoc(
-    ejecucionRef,
-    prepararEjecucion(ejecucion, evidenciasValidas.length),
-    { merge: true }
-  );
-
   let evidenciasProcesadas = 0;
   let fotosSincronizadas = 0;
 
@@ -199,6 +194,7 @@ export async function subirRecorridoConFotos({
       }
 
       const resultadoFoto = await subirFotoEvidencia({
+        evidenciaId,
         evidencia,
         ejecucion,
       });
@@ -245,14 +241,7 @@ export async function subirRecorridoConFotos({
 
   batch.set(
     ejecucionRef,
-    {
-      pendienteSync: false,
-      sincronizado: true,
-      totalEvidencias: evidenciasValidas.length,
-      totalFotos: fotosSincronizadas,
-      sincronizadaEn: serverTimestamp(),
-      actualizadaEn: serverTimestamp(),
-    },
+    prepararEjecucion(ejecucion, evidenciasValidas.length, fotosSincronizadas),
     { merge: true }
   );
 

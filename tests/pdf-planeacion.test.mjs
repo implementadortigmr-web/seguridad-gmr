@@ -195,12 +195,12 @@ test('registro deja vacias las plazas sin persona para poder escribir el nombre 
   assert.doesNotMatch(visibleText(doc), /POR ASIGNAR/);
 });
 
-test('reporte semanal quita area, muestra turno programado y enumera recibos', () => {
+test('reporte semanal quita área, muestra turno programado y conecta el generador de recibos', () => {
   const source = fs.readFileSync(new URL('../src/pages/admin/reportes/ReporteSemanalEventuales.jsx', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /<th>Área<\/th>|'ÁREA'/);
   assert.match(source, /Detalle de turnos y asistencia/);
   assert.match(source, /TURNO PROGRAMADO/);
   assert.match(source, /Horas turno/);
-  assert.match(source, /Recibo \$\{String\(receiptNumber\)/);
+  assert.match(source, /dibujarRecibosEventuales\(doc, \{ propiedad, rango, summary, folio, logo \}\)/);
   assert.match(source, /asistenciaProgramacionesReporte/);
 });

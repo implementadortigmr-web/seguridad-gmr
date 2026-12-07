@@ -10,6 +10,7 @@ const GuardiaDashboard = lazy(() => import('./pages/guardia/GuardiaDashboard'));
 const SupervisorDashboard = lazy(() => import('./pages/SupervisorDashboard'));
 const AdminDashboard = lazy(() => import('./pages/admin/AdminDashboard'));
 const RHDashboard = lazy(() => import('./pages/rh/RHDashboard'));
+const RhVanDashboard = lazy(() => import('./pages/rh/RhVanDashboard'));
 const SolicitudesPersonalDashboard = lazy(() => import('./pages/solicitante/SolicitudesPersonalDashboard'));
 const NominasDashboard = lazy(() => import('./pages/nominas/NominasDashboard'));
 const AsistenciaDashboard = lazy(() => import('./modules/asistencia/AsistenciaDashboard'));
@@ -60,6 +61,7 @@ function AppRoutes() {
     <Route path="/admin" element={<ProtectedRoute path="/admin" allowedRoles={['administrador']}><AdminDashboard /></ProtectedRoute>} />
     <Route path="/supervisor" element={<ProtectedRoute path="/supervisor" allowedRoles={['supervisor']}><SupervisorDashboard /></ProtectedRoute>} />
     <Route path="/rh" element={<ProtectedRoute path="/rh" allowedRoles={['rh']}><RHDashboard /></ProtectedRoute>} />
+    <Route path="/rh-van" element={<ProtectedRoute path="/rh-van"><RhVanDashboard /></ProtectedRoute>} />
     <Route path="/solicitudes-personal" element={<ProtectedRoute path="/solicitudes-personal" allowedRoles={['solicitante']}><SolicitudesPersonalDashboard /></ProtectedRoute>} />
     <Route path="/nominas" element={<ProtectedRoute path="/nominas" allowedRoles={['nominas']}><NominasDashboard /></ProtectedRoute>} />
     <Route path="/guardia" element={<ProtectedRoute path="/guardia" allowedRoles={['guardia']}><GuardiaDashboard /></ProtectedRoute>} />

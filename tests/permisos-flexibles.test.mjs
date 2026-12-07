@@ -9,9 +9,10 @@ const supervisor = (extra={}) => ({rol:'supervisor',perfilAcceso:'supervisor',no
 const read = p => fs.readFileSync(new URL('../'+p, import.meta.url),'utf8');
 async function grant(h, permisos, uid='supervisor') { return h.call('seguridadActualizarPermisosUsuario',{uid,permisosSistema:permisos}); }
 
-test('los permisos operativos son flexibles y los dos confidenciales tienen roles exclusivos',()=>{
- for(const rol of ['supervisor','solicitante','rh','nominas','guardia','asistencia','validador_pagos','tesoreria']) assert.deepEqual(permisosAsignablesParaRol(rol), CATALOGO_PERMISOS.map(p=>p.value).filter(p=>(p!==P.CAPTURAR_IDENTIFICACION||rol==='rh')&&(p!==P.CONSULTAR_IDENTIFICACION||rol==='tesoreria')));
- assert.equal(CATALOGO_PERMISOS.length,20);assert(!permisosAsignablesParaRol('supervisor').includes('*'));
+test('los permisos operativos son flexibles y los confidenciales y RH Van tienen roles exclusivos',()=>{
+ for(const rol of ['supervisor','solicitante','rh','nominas','guardia','asistencia','validador_pagos','tesoreria']) assert.deepEqual(permisosAsignablesParaRol(rol), CATALOGO_PERMISOS.map(p=>p.value).filter(p=>(p!==P.CAPTURAR_IDENTIFICACION||rol==='rh')&&(p!==P.CONSULTAR_IDENTIFICACION||rol==='tesoreria')&&p!==P.CONSULTAR_RH_VAN));
+ assert.equal(CATALOGO_PERMISOS.length,21);assert(!permisosAsignablesParaRol('supervisor').includes('*'));
+ assert.deepEqual(permisosAsignablesParaRol('rh_van'),[P.CONSULTAR_RH_VAN]);
  assert.equal(read('shared/perfilesAcceso.js'),read('functions/perfilesAcceso.js'));
  assert.equal(read('shared/asistenciaDomain.js'),read('functions/asistenciaDomain.js'));
 });
@@ -64,7 +65,8 @@ test('los permisos de personal no permiten crear personal México ni consultar t
  const result=await h.call('asistenciaListarPersonal',{propiedadId:'hrm'},'supervisor');assert(result.rows.every(r=>r.tipo!=='personal_mexico'));
 });
 test('reglas contienen el catálogo flexible y protección del ámbito de reportes',()=>{
- for(const file of ['firestore.rules','storage.rules']){const s=read(file);assert.match(s,/permisosFlexiblesActivos\(\)/);for(const p of CATALOGO_PERMISOS)assert(s.includes("'"+p.value+"'"));}
+ const permisosEnReglas = CATALOGO_PERMISOS.filter(p => p.value !== P.CONSULTAR_RH_VAN);
+ for(const file of ['firestore.rules','storage.rules']){const s=read(file);assert.match(s,/permisosFlexiblesActivos\(\)/);for(const p of permisosEnReglas)assert(s.includes("'"+p.value+"'"));}
  assert.match(read('firestore.rules'),/puedeLeerReporteSeguridad\('reportes.recorridos'\)/);
  assert.match(read('firestore.rules'),/puedeLeerReporteSeguridad\('reportes.incidencias'\)/);
  assert.match(read('src/services/reportesRecorridosService.js'),/where\('propiedadId', '==', id\)/);

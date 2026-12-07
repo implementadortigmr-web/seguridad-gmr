@@ -1,4 +1,5 @@
 import { getDownloadURL, ref, uploadBytes } from "firebase/storage";
+import { localDb } from "./offlineDb";
 import { storage } from "./firebase";
 import { compressImage, createThumbnail } from "../utils/image";
 
@@ -35,7 +36,42 @@ function dataUrlToBlob(dataUrl = "") {
   return new Blob([bytes], { type: mime });
 }
 
-export async function subirFotoEvidencia({ evidencia, ejecucion }) {
+async function sincronizarArchivoPunto({ ruta, campo, evidencia, generarImagen, metadata }) {
+  const destino = ref(storage, ruta);
+  const recuperando = evidencia[campo] === ruta;
+  if (recuperando) {
+    try {
+      return await getDownloadURL(destino);
+    } catch (error) {
+      if (error.code !== "storage/object-not-found") {
+        throw errorDeFoto("consultar el enlace", error);
+      }
+    }
+  }
+
+  const imagen = await generarImagen();
+  try {
+    await uploadBytes(destino, imagen, { contentType: "image/jpeg", customMetadata: metadata });
+  } catch (error) {
+    throw errorDeFoto("subir la imagen", error);
+  }
+  if (evidencia.id) {
+    await localDb.evidencias.update(evidencia.id, { [campo]: ruta });
+  }
+  try {
+    return await getDownloadURL(destino);
+  } catch (error) {
+    throw errorDeFoto("consultar el enlace", error);
+  }
+}
+
+function errorDeFoto(etapa, causa) {
+  const error = new Error(`Tu recorrido sigue guardado en el celular. Falló el paso de ${etapa} (${causa.code || "sin código"}).`, { cause: causa });
+  error.code = causa.code;
+  return error;
+}
+
+export async function subirFotoEvidencia({ evidencia, ejecucion, evidenciaId }) {
   if (!evidencia?.foto) {
     return {
       fotoSincronizada: false,
@@ -56,45 +92,26 @@ export async function subirFotoEvidencia({ evidencia, ejecucion }) {
   const archivoBase = `${String(evidencia.puntoOrden || 0).padStart(
     2,
     "0"
-  )}_${puntoId}_${Date.now()}`;
+  )}_${puntoId}_${encodeURIComponent(evidenciaId)}`;
 
   const fotoPath = `evidencias/${propiedadId}/${guardiaId}/${ejecucionId}/${archivoBase}.jpg`;
   const thumbPath = `evidencias/${propiedadId}/${guardiaId}/${ejecucionId}/${archivoBase}_thumb.jpg`;
 
-  const fotoRef = ref(storage, fotoPath);
-  const thumbRef = ref(storage, thumbPath);
-
-  const fotoOptimizada = await compressImage(evidencia.foto);
-  const thumbnail = await createThumbnail(fotoOptimizada);
-
-  await Promise.all([
-    uploadBytes(fotoRef, fotoOptimizada, {
-      contentType: "image/jpeg",
-      customMetadata: {
-        ejecucionId,
-        puntoId,
-        guardiaId,
-        propiedadId,
-        tipo: "foto_original",
-      },
-    }),
-
-    uploadBytes(thumbRef, thumbnail, {
-      contentType: "image/jpeg",
-      customMetadata: {
-        ejecucionId,
-        puntoId,
-        guardiaId,
-        propiedadId,
-        tipo: "thumbnail",
-      },
-    }),
-  ]);
-
-  const [fotoUrl, fotoThumbUrl] = await Promise.all([
-    getDownloadURL(fotoRef),
-    getDownloadURL(thumbRef),
-  ]);
+  let fotoOptimizada;
+  const obtenerFoto = async () => {
+    fotoOptimizada ??= await compressImage(evidencia.foto);
+    return fotoOptimizada;
+  };
+  const metadata = { ejecucionId, puntoId, guardiaId, propiedadId };
+  const fotoUrl = await sincronizarArchivoPunto({
+    ruta: fotoPath, campo: "avanceFoto", evidencia, generarImagen: obtenerFoto,
+    metadata: { ...metadata, tipo: "foto_original" },
+  });
+  const fotoThumbUrl = await sincronizarArchivoPunto({
+    ruta: thumbPath, campo: "avanceMiniatura", evidencia,
+    generarImagen: async () => createThumbnail(await obtenerFoto()),
+    metadata: { ...metadata, tipo: "thumbnail" },
+  });
 
   return {
     fotoSincronizada: true,

@@ -158,6 +158,13 @@ service firebase.storage {
     match /expedientes-identificacion/{archivo=**} { allow read, write: if false; }
 
     match /evidencias/{propiedadId}/{guardiaId}/{ejecucionId}/{archivoId} {
+      allow get: if request.auth != null
+        && request.auth.uid == guardiaId
+        && perfilActual().activo == true
+        && perfilActual().rol == 'guardia'
+        && perfilActual().get('permisosSistema', ['operacion.recorridos'])
+             .hasAny(['operacion.recorridos']);
+
       allow read: if usuarioActivo()
         && (
           esAdministrador()

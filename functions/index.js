@@ -9,7 +9,7 @@ import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import {
-  puedeRegistrarAsistencia, puedeVerPropiedad, puedeConsultarReportes, validarPersonal,
+  puedeRegistrarAsistencia, puedeVerPropiedad, puedeConsultarReportes, permisosPropiedades, validarPersonal,
   normalizarClave, tipoRequiereFoto, fechaEnZona, validarTransicion, personalPuedeOperarEnPropiedad,
   validarPinMexico, MAX_FOTO_BYTES, horasTranscurridasJornada,
   HORAS_CIERRE_MEXICO_DEFAULT, HORAS_PENDIENTE_EVENTUAL_DEFAULT,
@@ -25,6 +25,7 @@ import {
   puedeAutorizarRequisicion,
   puedeConsultarRequisiciones,
   puedeConsultarPagosEventuales,
+  puedeConsultarRhVan,
   puedeCapturarIdentificacion,
   puedeConsultarIdentificacion,
   puedeAccederExpedientes,
@@ -260,8 +261,8 @@ function datosExtraEventual(data = {}) {
   };
 }
 
-async function perfil(uid) {
-  const snap = await db.doc(`usuarios/${uid}`).get();
+async function perfil(uid, read = ref => ref.get()) {
+  const snap = await read(db.doc(`usuarios/${uid}`));
   const p = snap.exists ? snap.data() : null;
   if (p?.activo !== true) fail('permission-denied', 'Tu cuenta no esta activa.');
   return { ...p, id: uid };
@@ -505,17 +506,20 @@ export const seguridadGuardarUsuarioSistema = endpoint(async (req) => {
   if (typeof nombre !== 'string' || !nombre.trim() || nombre.trim().length > 160 || typeof acceso !== 'string'
     || typeof activo !== 'boolean') fail('invalid-argument', 'Completa nombre, acceso y estado.');
   let access;
-  try { access = expandirPerfilAcceso(perfilAcceso); } catch (e) { fail('invalid-argument', e.message); }
+  try { access = expandirPerfilAcceso(perfilAcceso, { estricto: true }); } catch (e) { fail('invalid-argument', e.message); }
   const permisos = access.rol === 'administrador' ? ['*'] : propiedadesPermitidasValidas(propiedadesPermitidas);
   if (!permisos) fail('invalid-argument', 'Selecciona propiedades validas.');
+  if (access.rol === 'rh_van' && permisos.includes('*')) {
+    fail('invalid-argument', 'Selecciona las propiedades asignadas a la cuenta RH Van.');
+  }
   await validarPropiedadesActivas(permisos);
   const shortUser = normalizarClave(acceso);
   const isEmail = acceso.includes('@');
   if (['guardia', 'asistencia'].includes(access.rol) && !isEmail && !/^[A-Z0-9_-]{3,32}$/.test(shortUser)) {
     fail('invalid-argument', 'Usuario corto: 3 a 32 letras, numeros, guiones o guion bajo.');
   }
-  if (['administrador', 'supervisor', 'rh', 'solicitante', 'nominas', 'validador_pagos', 'tesoreria'].includes(access.rol) && !isEmail) {
-    fail('invalid-argument', 'Administrador, supervisor, RH, solicitantes y Nóminas deben usar un correo válido.');
+  if (['administrador', 'supervisor', 'rh', 'solicitante', 'nominas', 'validador_pagos', 'tesoreria', 'rh_van'].includes(access.rol) && !isEmail) {
+    fail('invalid-argument', 'Este perfil debe usar un correo válido.');
   }
   const email = isEmail ? acceso.trim().toLowerCase() : `${shortUser.toLowerCase()}@seguridadgmr.local`;
   let account;
@@ -4040,6 +4044,9 @@ async function contextoPago(tx, uid, datos, permiso = null) {
   const user = await tx.get(db.doc(`usuarios/${uid}`));
   const actor = {...(user.data() || {}),id:uid};
   if (!user.exists || actor.activo !== true || !puedeConsultarPagosEventuales(actor) || (permiso && !tienePermiso(actor,permiso))) fail('permission-denied','No tienes el permiso requerido para pagos de Eventuales.');
+  return contextoPropiedadPago(tx, actor, datos);
+}
+async function contextoPropiedadPago(tx, actor, datos) {
   if (!puedeVerPropiedad(actor,datos.propiedadId)) fail('permission-denied','No tienes acceso a esta propiedad.');
   const [p,m] = await Promise.all([tx.get(db.doc(`propiedades/${datos.propiedadId}`)),tx.get(db.doc('configuracionAsistencia/mexico'))]);
   if (!p.exists || p.data()?.activo !== true) fail('failed-precondition','Propiedad no disponible.');
@@ -4058,10 +4065,17 @@ async function leerDocumentosPago(tx, collection, ids) {
   }
   return rows;
 }
+function consultaJornadasPago(datos) {
+  return db.collection('asistenciaJornadas')
+    .where('propiedadId', '==', datos.propiedadId)
+    .where('tipoPersonal', '==', 'eventual')
+    .where('fechaJornada', '>=', datos.rango.desde)
+    .where('fechaJornada', '<=', datos.rango.hasta)
+    .orderBy('fechaJornada', 'desc');
+}
 async function cortePagoActual(tx, datos, ctx) {
   const [snap, lim] = await Promise.all([
-    tx.get(db.collection('asistenciaJornadas').where('propiedadId','==',datos.propiedadId).where('tipoPersonal','==','eventual')
-      .where('fechaJornada','>=',datos.rango.desde).where('fechaJornada','<=',datos.rango.hasta).orderBy('fechaJornada','desc').limit(MAX_JORNADAS_CORTE+1)),
+    tx.get(consultaJornadasPago(datos).limit(MAX_JORNADAS_CORTE+1)),
     tx.get(db.doc('configuracionAsistencia/limites')),
   ]);
   if (snap.docs.length>MAX_JORNADAS_CORTE) fail('failed-precondition','La semana supera 5000 jornadas. No se autorizará un corte incompleto.');
@@ -4188,6 +4202,103 @@ export const pagosResolverValidacion = endpoint(async req=>{
     const evento=eventoPago(ctx,accion==='retirar'?'autorizacion_retirada':'devuelta',actual.revision,motivo);
     guardarEventoPago(tx,datos,actual,{estado:'devuelta',autorizadoPor:null,autorizadoNombre:null,autorizadoEn:null},evento);
     return {estado:'devuelta',revision:actual.revision};
+  });
+});
+
+// Consulta de Eventuales para RH Van. Cada petición valida el perfil y el alcance en el servidor.
+async function perfilRhVan(uid, read) {
+  const actor = await perfil(uid, read);
+  if (!puedeConsultarRhVan(actor)) fail('permission-denied', 'Tu cuenta no tiene acceso a RH Van.');
+  return actor;
+}
+
+async function contextoRhVan(tx, uid, datos) {
+  const actor = await perfilRhVan(uid, ref => tx.get(ref));
+  if (!permisosPropiedades(actor).includes(datos.propiedadId)) {
+    fail('permission-denied', 'No tienes acceso a esta propiedad.');
+  }
+  return contextoPropiedadPago(tx, actor, datos);
+}
+
+async function leerAutorizacionRhVan(tx, datos) {
+  const actual = (await tx.get(datos.ref)).data();
+  if (actual?.estado !== 'autorizada') return { estado: actual?.estado || 'borrador', revision: null };
+  const { revision, huella } = actual;
+  if (!Number.isSafeInteger(revision) || revision < 1) fail('failed-precondition', 'La versión autorizada requiere revisión.');
+  const version = (await tx.get(versionPagoRef(datos, revision))).data();
+  if (!version?.corte || version.huella !== huella) {
+    fail('failed-precondition', 'No se pudo consultar el corte autorizado. Solicita revisión a Sistemas.');
+  }
+  return { estado: actual.estado, revision, corte: version.corte };
+}
+
+export const rhVanListarPropiedades = endpoint(async req => {
+  const actor = await perfilRhVan(req.auth.uid);
+  const permitidas = new Set(permisosPropiedades(actor));
+  const operativas = await propiedadesOperativasEventuales();
+  return { propiedades: operativas.filter(p => permitidas.has(p.id)) };
+});
+
+export const rhVanConsultarSemana = endpoint(async req => {
+  const datos = datosSemanaPago(req.data);
+  return db.runTransaction(async tx => {
+    const ctx = await contextoRhVan(tx, req.auth.uid, datos);
+    const autorizacion = await leerAutorizacionRhVan(tx, datos);
+    const corte = autorizacion.corte || (await cortePagoActual(tx, datos, ctx)).corte;
+    const personas = corte.personas.map(persona => {
+      const diasTrabajados = new Set(
+        persona.jornadas.filter(jornada => jornada.minutos != null && jornada.fecha).map(jornada => jornada.fecha)
+      ).size;
+      const jornadas = persona.jornadas.map(jornada => ({
+        id: jornada.id, fecha: jornada.fecha, puesto: jornada.puesto, turno: jornada.turno,
+        entradaMs: jornada.entradaMs, salidaMs: jornada.salidaMs, normales: jornada.normales,
+        extra: jornada.extra, importe: jornada.importe, pendiente: jornada.pendiente || jornada.requiereRevision,
+        sinSalidaResuelta: jornada.sinSalidaResuelta,
+      })).sort((a, b) => a.fecha.localeCompare(b.fecha) || a.entradaMs - b.entradaMs);
+      return {
+        empleadoId: persona.empleadoId, nombre: persona.nombre, puesto: persona.puesto,
+        diasTrabajados, importeCentavos: persona.importeCentavos, jornadas,
+      };
+    }).sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+    return {
+      propiedad: ctx.propiedad, semana: datos.semana, rango: datos.rango, zona: corte.zona || ctx.zona,
+      estado: autorizacion.estado, revision: autorizacion.revision, semanaTerminada: ctx.semanaTerminada,
+      totalCentavos: corte.totalCentavos, totalJornadas: corte.totalJornadas,
+      requiereRevision: corte.bloqueos.length > 0, personas,
+    };
+  });
+});
+
+export const rhVanBuscarQr = endpoint(async req => {
+  const datos = datosSemanaPago(req.data);
+  const valor = req.data.clave;
+  const clave = typeof valor === 'string' && valor.length <= 80 ? normalizarClave(valor) : '';
+  if (!/^[A-Z0-9_-]{1,64}$/.test(clave)) fail('invalid-argument', 'Escribe o escanea un código válido.');
+
+  return db.runTransaction(async tx => {
+    await contextoRhVan(tx, req.auth.uid, datos);
+    const autorizacion = await leerAutorizacionRhVan(tx, datos);
+    if (autorizacion.revision !== (req.data.revision ?? null)) {
+      fail('aborted', 'El corte semanal cambió. Consulta la semana de nuevo.');
+    }
+    const reserva = await tx.get(db.doc(`asistenciaClaves/${clave}`));
+    let candidatos;
+    if (reserva.exists) {
+      candidatos = [reserva.data()?.empleadoId].filter(idValido);
+    } else {
+      const anteriores = await tx.get(db.collection('asistenciaPersonal').where('clave', '==', clave).limit(11));
+      candidatos = anteriores.docs.length <= 10 ? anteriores.docs.map(persona => persona.id) : [];
+    }
+    const coincidencias = await Promise.all(candidatos.map(async id => {
+      if (autorizacion.corte) return autorizacion.corte.personas.some(persona => persona.empleadoId === id);
+      const jornadas = await tx.get(consultaJornadasPago(datos).where('empleadoId', '==', id).limit(1));
+      return !jornadas.empty;
+    }));
+    const encontrados = candidatos.filter((_, indice) => coincidencias[indice]);
+    if (encontrados.length !== 1) {
+      fail('not-found', 'No se encontró una coincidencia única para ese QR en la semana y propiedad seleccionadas.');
+    }
+    return { empleadoId: encontrados[0] };
   });
 });
 

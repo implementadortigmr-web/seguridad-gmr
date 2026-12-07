@@ -1,3 +1,4 @@
+import { dibujarRecibosEventuales } from '../../../services/pdfRecibosEventuales';
 import RevisionJornadaModal from './RevisionJornadaModal';
 import { fechaSalidaTexto, revisionJornada } from '../../../../shared/operacionEventuales';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -317,113 +318,8 @@ async function pdfEventuales({ propiedad, rango, summary, control, folio }) {
 async function pdfRecibos({ propiedad, rango, summary, folio }) {
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'letter' });
-  const W = doc.internal.pageSize.getWidth();
-  const H = doc.internal.pageSize.getHeight();
   const logo = await cargarLogoDataUrl();
-
-  function drawReceipt(person, top, height, receiptNumber, receiptTotal) {
-    const x = 28;
-    const width = W - 56;
-    doc.setDrawColor(210, 214, 219);
-    doc.roundedRect(x, top, width, height, 10, 10, 'S');
-
-    doc.setFillColor(16, 40, 58);
-    doc.roundedRect(x, top, width, 58, 10, 10, 'F');
-    doc.rect(x, top + 48, width, 10, 'F');
-    if (logo) doc.addImage(logo, 'PNG', x + 16, top + 14, 145, 30, undefined, 'FAST');
-    doc.setTextColor(255);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(13);
-    doc.text(propiedad.nombre, x + 178, top + 27);
-    doc.setFontSize(8.5);
-    doc.text(`Folio: ${folio}`, x + width - 16, top + 22, { align: 'right' });
-    doc.setFontSize(8);
-    doc.text(`Recibo ${String(receiptNumber).padStart(2, '0')} de ${String(receiptTotal).padStart(2, '0')}`, x + width - 16, top + 39, { align: 'right' });
-
-    doc.setTextColor(30, 35, 42);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12.5);
-    doc.text(String(person.nombre || '').toLocaleUpperCase('es-MX'), W / 2, top + 82, { align: 'center' });
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9.5);
-    doc.text(`Puesto: ${person.puesto}`, x + 15, top + 105);
-    doc.text(`Semana: ${rango.week}`, x + 190, top + 105);
-    doc.text(`Periodo: ${rango.desde} a ${rango.hasta}`, x + 300, top + 105);
-
-    const cols = ['Fecha', 'Entrada', 'Salida', 'Fecha salida', 'Horas', 'Tarifa', 'Pago'];
-    const widths = [78, 48, 48, 78, 55, 98, 95];
-    let y = top + 122;
-    let cx = x + 15;
-    doc.setFillColor(183, 86, 74);
-    doc.rect(cx, y, widths.reduce((a, b) => a + b, 0), 22, 'F');
-    doc.setTextColor(255);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8);
-    cols.forEach((c, i) => { doc.text(c, cx + 5, y + 14); cx += widths[i]; });
-    y += 22;
-
-    const jornadas = [...person.jornadas].sort((a, b) => String(a.fechaJornada).localeCompare(String(b.fechaJornada)));
-    const maxRows = 5;
-    jornadas.slice(0, maxRows).forEach((row, idx) => {
-      const calc = row.calculoPago;
-      cx = x + 15;
-      const values = [
-        row.fechaJornada || '-',
-        horaTexto(row.entradaEn, row.zonaHoraria),
-        row.salidaEn ? horaTexto(row.salidaEn, row.zonaHoraria) : '-',
-        fechaSalidaTexto(row.salidaEn,row.zonaHoraria),
-        calc.pendiente ? '-' : calc.horasPagables.toFixed(2),
-        dinero(calc.tarifa),
-        calc.pendiente ? '-' : dinero(calc.total),
-      ];
-      doc.setFillColor(...(idx % 2 ? [248, 248, 248] : [238, 235, 230]));
-      doc.rect(cx, y, widths.reduce((a, b) => a + b, 0), 20, 'F');
-      doc.setTextColor(45, 45, 45);
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(7.8);
-      values.forEach((v, i) => { doc.text(String(v), cx + 5, y + 13); cx += widths[i]; });
-      y += 20;
-    });
-
-    if (jornadas.length > maxRows) {
-      doc.setTextColor(100);
-      doc.setFontSize(7.5);
-      doc.text(`+ ${jornadas.length - maxRows} registros adicionales incluidos en el total semanal.`, x + 15, y + 11);
-      y += 15;
-    }
-
-    const boxY = top + height - 108;
-    doc.setFillColor(238, 235, 230);
-    doc.roundedRect(x + 15, boxY, width - 30, 58, 6, 6, 'F');
-    doc.setTextColor(45, 45, 45);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(9);
-    doc.text(`Días: ${person.dias}`, x + 28, boxY + 20);
-    doc.text(`Horas: ${person.horasPagables.toFixed(2)}`, x + 130, boxY + 20);
-    doc.text(`Normales: ${person.horasNormales.toFixed(2)}`, x + 250, boxY + 20);
-    doc.text(`Extra: ${person.horasExtra.toFixed(2)}`, x + 390, boxY + 20);
-    doc.text(`Sueldo: ${dinero(person.pagoNormal)}`, x + 28, boxY + 42);
-    doc.text(`Horas extra: ${dinero(person.pagoExtra)}`, x + 210, boxY + 42);
-    doc.setTextColor(183, 72, 58);
-    doc.text(`Total a pagar: ${dinero(person.total)}`, x + 382, boxY + 42);
-
-    doc.setDrawColor(180);
-    doc.line(x + 45, top + height - 20, x + 220, top + height - 20);
-    doc.line(x + width - 220, top + height - 20, x + width - 45, top + height - 20);
-    doc.setTextColor(80);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8);
-    doc.text('Firma del empleado', x + 132, top + height - 7, { align: 'center' });
-    doc.text('Firma de autorización', x + width - 132, top + height - 7, { align: 'center' });
-  }
-
-  const receiptHeight = 350;
-  summary.personas.forEach((person, index) => {
-    const slot = index % 2;
-    if (index > 0 && slot === 0) doc.addPage();
-    drawReceipt(person, 25 + slot * 365, receiptHeight, index + 1, summary.personas.length);
-  });
-
+  dibujarRecibosEventuales(doc, { propiedad, rango, summary, folio, logo });
   doc.save(`recibos_eventuales_${rango.desde}_a_${rango.hasta}.pdf`);
 }
 

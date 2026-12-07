@@ -11,7 +11,7 @@ import { auth, db } from "../services/firebase";
 
 const AuthContext = createContext(null);
 
-const VALID_ROLES = ["administrador", "supervisor", "rh", "solicitante", "nominas", "guardia", "asistencia", "validador_pagos", "tesoreria"];
+const VALID_ROLES = ["administrador", "supervisor", "rh", "solicitante", "nominas", "guardia", "asistencia", "validador_pagos", "tesoreria", "rh_van"];
 const PROFILE_CACHE_PREFIX = "seguridadGmr.profile.";
 
 function getReadableAuthError(error) {
