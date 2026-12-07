@@ -66,9 +66,18 @@ test('los permisos de personal no permiten crear personal México ni consultar t
 });
 test('reglas contienen el catálogo flexible y protección del ámbito de reportes',()=>{
  const permisosEnReglas = CATALOGO_PERMISOS.filter(p => p.value !== P.CONSULTAR_RH_VAN);
- for(const file of ['firestore.rules','storage.rules']){const s=read(file);assert.match(s,/permisosFlexiblesActivos\(\)/);for(const p of permisosEnReglas)assert(s.includes("'"+p.value+"'"));}
- assert.match(read('firestore.rules'),/puedeLeerReporteSeguridad\('reportes.recorridos'\)/);
- assert.match(read('firestore.rules'),/puedeLeerReporteSeguridad\('reportes.incidencias'\)/);
+ const reglas = read('firestore.rules');
+ assert.match(reglas, /permisosFlexiblesActivos\(\)/);
+ for (const permiso of permisosEnReglas) assert(reglas.includes(`'${permiso.value}'`));
+ const archivos = read('storage.rules');
+ assert.match(archivos, /perfilFlexibleCaptura\(perfil, permisos\)/);
+ for (const permiso of ['operacion.recorridos', 'operacion.incidencias', 'operacion.asistencia',
+   'reportes.recorridos', 'reportes.incidencias', 'reportes.eventuales', 'reportes.practicantes', 'reportes.mexico']) {
+   assert(archivos.includes(`'${permiso}'`));
+ }
+ assert.match(reglas, /puedeLeerCapturaSeguridad\(perfilActual\(\), resource\.data, 'operacion\.recorridos', 'reportes\.recorridos'\)/);
+ assert.match(reglas, /puedeLeerCapturaSeguridad\(perfilActual\(\), resource\.data, 'operacion\.incidencias', 'reportes\.incidencias'\)/);
+ assert.match(reglas, /permisoCapturaSeguridad\(perfil, permisoReporte, 'supervisor'\)\s*&& puedeVerPropiedadCaptura\(perfil, datos\)/);
  assert.match(read('src/services/reportesRecorridosService.js'),/where\('propiedadId', '==', id\)/);
  assert.match(read('src/services/incidenciasAdminService.js'),/where\("propiedadId", "==", id\)/);
 });

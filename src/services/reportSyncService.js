@@ -2,7 +2,7 @@ import {
   doc,
   serverTimestamp,
   Timestamp,
-  writeBatch,
+  setDoc,
 } from "firebase/firestore";
 import { db } from "./firebase";
 import { subirFotoEvidencia } from "./storageService";
@@ -227,25 +227,18 @@ export async function subirRecorridoConFotos({
     }
   );
 
-  const batch = writeBatch(db);
+  // Cada evidencia se confirma por separado para respetar el límite de
+  // evaluación de reglas de Firestore. Los IDs se conservan al reintentar.
+  await procesarConLimite(evidenciasPreparadas, 2, ({ id, data }) =>
+    setDoc(doc(db, COLLECTION_EVIDENCIAS, id), data, { merge: true })
+  );
 
-  evidenciasPreparadas.forEach((evidenciaPreparada) => {
-    const evidenciaRef = doc(
-      db,
-      COLLECTION_EVIDENCIAS,
-      evidenciaPreparada.id
-    );
-
-    batch.set(evidenciaRef, evidenciaPreparada.data, { merge: true });
-  });
-
-  batch.set(
+  // Los reportes ven el recorrido cuando ya se confirmaron sus evidencias.
+  await setDoc(
     ejecucionRef,
     prepararEjecucion(ejecucion, evidenciasValidas.length, fotosSincronizadas),
     { merge: true }
   );
-
-  await batch.commit();
 
   if (typeof onProgress === "function") {
     onProgress({

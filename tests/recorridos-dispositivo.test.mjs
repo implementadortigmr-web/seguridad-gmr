@@ -59,7 +59,10 @@ test('una lectura de cache no confirma que un celular no tenga configuracion', (
 test('las reglas nuevas solo permiten administrar el filtro a administracion', () => {
   const rules = read('firestore.rules');
   const match = rules.slice(rules.indexOf('match /restriccionesRecorridosDispositivo/'), rules.indexOf('match /ejecucionesRecorridos/'));
-  assert.match(match, /allow get: if esAdministrador\(\)\s*\|\| \(esGuardia\(\) && \(tienePermisoSistema\('operacion\.recorridos'\)\s*\|\| tienePermisoSistema\('operacion\.incidencias'\)\s*\|\| tienePermisoSistema\('operacion\.asistencia'\)\)\)/);
+  assert.match(match, /allow get: if estaAutenticado\(\) && puedeLeerFiltroDispositivo\(perfilActual\(\)\)/);
+  const acceso = rules.slice(rules.indexOf('function puedeLeerFiltroDispositivo('), rules.indexOf('match /restriccionesRecorridosDispositivo/'));
+  assert.match(acceso, /perfil\.activo == true/);
+  assert.match(acceso, /permisos\.hasAny\(\['operacion\.recorridos', 'operacion\.incidencias', 'operacion\.asistencia'\]\)/);
   assert.match(match, /allow list: if esAdministrador\(\)/);
   assert.match(match, /allow create, update: if esAdministrador\(\)/);
   assert.match(match, /allow delete: if false/);

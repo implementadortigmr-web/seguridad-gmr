@@ -77,10 +77,6 @@ service cloud.firestore {
       ];
     }
 
-    function operadorSeguridad() {
-      return esGuardia() || permisosFlexiblesActivos();
-    }
-
     function permisoBaseRol(permiso) {
       return esAdministrador()
         || (esRH() && permiso in [
@@ -176,11 +172,6 @@ service cloud.firestore {
         : accesoGlobalPropiedades() || propiedadesCuenta().hasAny([propiedadId]));
     }
 
-    function puedeLeerReporteSeguridad(permiso) {
-      return tienePermisoSistema(permiso) && (accesoGlobalPropiedades()
-        || (resource.data.propiedadId is string && puedeVerPropiedad(resource.data.propiedadId)));
-    }
-
     match /usuarios/{usuarioId} {
       allow read: if usuarioActivo()
         && (esAdministrador() || request.auth.uid == usuarioId);
@@ -260,9 +251,8 @@ service cloud.firestore {
     }
 
     match /asignacionesRecorridos/{asignacionId} {
-      allow read: if usuarioActivo()
-        && (esAdministrador() || puedeLeerReporteSeguridad('reportes.recorridos')
-          || (operadorSeguridad() && tienePermisoSistema('operacion.recorridos') && resource.data.guardiaId == request.auth.uid));
+      allow read: if estaAutenticado()
+        && puedeLeerCapturaSeguridad(perfilActual(), resource.data, 'operacion.recorridos', 'reportes.recorridos');
       allow create, update: if esAdministrador()
         && request.resource.data.plantillaId is string
         && request.resource.data.plantillaNombre is string
@@ -302,16 +292,22 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    function puedeLeerFiltroDispositivo(perfil) {
+      let permisos = perfil.get('permisosSistema', null);
+      return perfil.activo == true
+        && (perfil.rol == 'administrador'
+          || (permisos is list
+            ? ((perfil.rol == 'guardia' || perfilFlexibleSeguridad(perfil, permisos))
+                && permisos.hasAny(['operacion.recorridos', 'operacion.incidencias', 'operacion.asistencia']))
+              || (perfil.rol == 'asistencia' && 'operacion.asistencia' in permisos)
+            : perfil.rol in ['guardia', 'asistencia']));
+    }
+
     // Piloto operativo: solo Administración configura el filtro del celular.
     // Se conserva el nombre de colección para aprovechar las asignaciones existentes.
     // Las reglas de sincronización histórica no se endurecen por cambios del filtro.
     match /restriccionesRecorridosDispositivo/{dispositivoId} {
-      allow get: if esAdministrador()
-        || (esGuardia() && (tienePermisoSistema('operacion.recorridos')
-          || tienePermisoSistema('operacion.incidencias')
-          || tienePermisoSistema('operacion.asistencia')))
-        || ((esAsistencia() || permisosFlexiblesActivos()) && (tienePermisoSistema('operacion.recorridos')
-          || tienePermisoSistema('operacion.incidencias') || tienePermisoSistema('operacion.asistencia')));
+      allow get: if estaAutenticado() && puedeLeerFiltroDispositivo(perfilActual());
       allow list: if esAdministrador();
       allow create, update: if esAdministrador()
         && dispositivoId.matches('^[A-Za-z0-9_-]{1,128}$')
@@ -330,29 +326,74 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Se reutiliza el perfil al autorizar recorridos e incidencias.
+    function perfilFlexibleSeguridad(perfil, permisos) {
+      return permisos is list
+        && perfil.get('permisosFlexibles', false) == true
+        && perfil.rol in ['supervisor', 'solicitante', 'rh', 'nominas', 'guardia',
+          'asistencia', 'validador_pagos', 'tesoreria'];
+    }
+
+    function permisoCapturaSeguridad(perfil, permiso, rolBase) {
+      let permisos = perfil.get('permisosSistema', null);
+      return permisos is list
+        ? permiso in permisos && (perfil.rol == rolBase || perfilFlexibleSeguridad(perfil, permisos))
+        : perfil.rol == rolBase;
+    }
+
+    function propiedadesCapturaSeguridad(perfil) {
+      let permitidas = perfil.get('propiedadesPermitidas', []);
+      let asignadas = perfil.get('propiedadesAsignadas', []);
+      let principal = perfil.get('propiedadId', null);
+      let supervisor = perfil.rol == 'supervisor'
+        && !perfilFlexibleSeguridad(perfil, perfil.get('permisosSistema', null));
+      return permitidas is list && permitidas.size() > 0
+        ? permitidas
+        : (supervisor && asignadas is list && asignadas.size() > 0
+          ? asignadas
+          : (principal is string
+            ? (principal == 'todas' ? (supervisor ? ['*'] : []) : [principal])
+            : []));
+    }
+
+    function puedeVerPropiedadCaptura(perfil, datos) {
+      let propiedades = propiedadesCapturaSeguridad(perfil);
+      return (perfil.rol != 'asistencia' && '*' in propiedades)
+        || (datos.propiedadId is string && datos.propiedadId in propiedades
+          && (perfil.rol != 'asistencia' || propiedades.size() == 1));
+    }
+
+    function puedeGuardarCapturaSeguridad(perfil, datos, permiso) {
+      return perfil.activo == true
+        && datos.guardiaId == request.auth.uid
+        && permisoCapturaSeguridad(perfil, permiso, 'guardia')
+        && datos.propiedadId is string
+        && puedeVerPropiedadCaptura(perfil, datos);
+    }
+
+    function puedeLeerCapturaSeguridad(perfil, datos, permisoOperacion, permisoReporte) {
+      return perfil.activo == true
+        && (perfil.rol == 'administrador'
+          || (datos.guardiaId == request.auth.uid && permisoCapturaSeguridad(perfil, permisoOperacion, 'guardia'))
+          || (permisoCapturaSeguridad(perfil, permisoReporte, 'supervisor')
+            && puedeVerPropiedadCaptura(perfil, datos)));
+    }
+
     match /ejecucionesRecorridos/{ejecucionId} {
-      allow read: if usuarioActivo()
-        && (esAdministrador() || puedeLeerReporteSeguridad('reportes.recorridos')
-          || (operadorSeguridad() && tienePermisoSistema('operacion.recorridos') && resource.data.guardiaId == request.auth.uid));
-      allow create, update: if operadorSeguridad()
-        && tienePermisoSistema('operacion.recorridos')
-        && request.resource.data.guardiaId == request.auth.uid
-        && request.resource.data.propiedadId is string
-        && puedeVerPropiedad(request.resource.data.propiedadId)
+      allow read: if estaAutenticado()
+        && puedeLeerCapturaSeguridad(perfilActual(), resource.data, 'operacion.recorridos', 'reportes.recorridos');
+      allow create, update: if estaAutenticado()
+        && puedeGuardarCapturaSeguridad(perfilActual(), request.resource.data, 'operacion.recorridos')
         && request.resource.data.plantillaId is string
         && request.resource.data.estado is string;
       allow delete: if false;
     }
 
     match /evidenciasPuntos/{evidenciaId} {
-      allow read: if usuarioActivo()
-        && (esAdministrador() || puedeLeerReporteSeguridad('reportes.recorridos')
-          || (operadorSeguridad() && tienePermisoSistema('operacion.recorridos') && resource.data.guardiaId == request.auth.uid));
-      allow create, update: if operadorSeguridad()
-        && tienePermisoSistema('operacion.recorridos')
-        && request.resource.data.guardiaId == request.auth.uid
-        && request.resource.data.propiedadId is string
-        && puedeVerPropiedad(request.resource.data.propiedadId)
+      allow read: if estaAutenticado()
+        && puedeLeerCapturaSeguridad(perfilActual(), resource.data, 'operacion.recorridos', 'reportes.recorridos');
+      allow create, update: if estaAutenticado()
+        && puedeGuardarCapturaSeguridad(perfilActual(), request.resource.data, 'operacion.recorridos')
         && request.resource.data.ejecucionId is string
         && request.resource.data.plantillaId is string
         && request.resource.data.puntoId is string
@@ -360,27 +401,30 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    function puedeActualizarIncidencia(perfil) {
+      let anterior = resource.data;
+      let nueva = request.resource.data;
+      return perfil.activo == true
+        && (perfil.rol == 'administrador'
+          || (anterior.guardiaId == request.auth.uid
+            && permisoCapturaSeguridad(perfil, 'operacion.incidencias', 'guardia')
+            && nueva.guardiaId == anterior.guardiaId && nueva.propiedadId == anterior.propiedadId)
+          || (permisoCapturaSeguridad(perfil, 'reportes.incidencias', 'supervisor')
+            && puedeVerPropiedadCaptura(perfil, anterior)
+            && nueva.diff(anterior).affectedKeys().hasOnly([
+              'estado', 'actualizadoEn', 'revisadaPor', 'revisadaPorNombre', 'enRevisionEn',
+              'resueltaEn', 'resueltaPor', 'resueltaPorNombre', 'comentarioResolucion', 'reabiertaEn'])
+            && nueva.estado in ['abierta', 'en_revision', 'resuelta']
+            && nueva.revisadaPor == request.auth.uid));
+    }
+
     match /incidencias/{incidenciaId} {
-      allow read: if usuarioActivo()
-        && (esAdministrador() || puedeLeerReporteSeguridad('reportes.incidencias')
-          || (operadorSeguridad() && tienePermisoSistema('operacion.incidencias') && resource.data.guardiaId == request.auth.uid));
-      allow create: if operadorSeguridad()
-        && tienePermisoSistema('operacion.incidencias')
-        && request.resource.data.guardiaId == request.auth.uid
-        && request.resource.data.propiedadId is string
-        && puedeVerPropiedad(request.resource.data.propiedadId)
+      allow read: if estaAutenticado()
+        && puedeLeerCapturaSeguridad(perfilActual(), resource.data, 'operacion.incidencias', 'reportes.incidencias');
+      allow create: if estaAutenticado()
+        && puedeGuardarCapturaSeguridad(perfilActual(), request.resource.data, 'operacion.incidencias')
         && request.resource.data.tipo in ['proveedor', 'hechos_relevantes'];
-      allow update: if usuarioActivo()
-        && (esAdministrador() || (puedeLeerReporteSeguridad('reportes.incidencias')
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'estado', 'actualizadoEn', 'revisadaPor', 'revisadaPorNombre', 'enRevisionEn',
-            'resueltaEn', 'resueltaPor', 'resueltaPorNombre', 'comentarioResolucion', 'reabiertaEn'])
-          && request.resource.data.estado in ['abierta', 'en_revision', 'resuelta']
-          && request.resource.data.revisadaPor == request.auth.uid)
-          || (operadorSeguridad() && tienePermisoSistema('operacion.incidencias')
-            && resource.data.guardiaId == request.auth.uid
-            && request.resource.data.guardiaId == resource.data.guardiaId
-            && request.resource.data.propiedadId == resource.data.propiedadId));
+      allow update: if estaAutenticado() && puedeActualizarIncidencia(perfilActual());
       allow delete: if false;
     }
 

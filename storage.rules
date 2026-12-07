@@ -13,204 +13,123 @@ service firebase.storage {
       ).data;
     }
 
-    function usuarioActivo() {
-      return estaAutenticado()
-        && perfilActual().activo == true;
-    }
-
-    function esAdministrador() {
-      return usuarioActivo()
-        && perfilActual().rol == 'administrador';
-    }
-
-    function esSupervisor() {
-      return usuarioActivo()
-        && perfilActual().rol == 'supervisor';
-    }
-
-    function esRH() {
-      return usuarioActivo()
-        && perfilActual().rol == 'rh';
-    }
-
-    function esNominas() {
-      return usuarioActivo()
-        && perfilActual().rol == 'nominas';
-    }
-
-    function esGuardia() {
-      return usuarioActivo()
-        && perfilActual().rol == 'guardia';
-    }
-
-    function esAsistencia() {
-      return usuarioActivo()
-        && perfilActual().rol == 'asistencia';
-    }
-
-
-    function tienePermisosPersonalizados() {
-      return usuarioActivo()
-        && perfilActual().keys().hasAny(['permisosSistema'])
-        && perfilActual().permisosSistema is list;
-    }
-
-    function permisosFlexiblesActivos() {
-      return tienePermisosPersonalizados()
-        && perfilActual().keys().hasAny(['permisosFlexibles'])
-        && perfilActual().permisosFlexibles == true
-        && perfilActual().rol in ['supervisor', 'solicitante', 'rh', 'nominas', 'guardia', 'asistencia', 'validador_pagos', 'tesoreria'];
-    }
-
-    function permisoCatalogo(permiso) {
-      return permiso in [
-        'configuracion.personal', 'configuracion.puestos', 'configuracion.horarios',
-        'rh.planeacion_personal', 'rh.solicitar_personal', 'rh.autorizar_requisiciones_personal',
-        'asistencia.resolver_turnos_eventuales', 'reportes.recorridos', 'reportes.incidencias',
-        'reportes.eventuales', 'reportes.practicantes', 'reportes.mexico',
-        'operacion.recorridos', 'operacion.incidencias', 'operacion.asistencia',
-        'pagos.preparar_eventuales', 'pagos.validar_eventuales', 'pagos.consultar_eventuales',
-        'expedientes.capturar_ine', 'expedientes.consultar_ine'
-      ];
-    }
-
-    function operadorSeguridad() {
-      return esGuardia() || permisosFlexiblesActivos();
-    }
-
-    function permisoBaseRol(permiso) {
-      return esAdministrador()
-        || (esRH() && permiso in ['reportes.eventuales', 'reportes.practicantes', 'reportes.mexico'])
-        || (esNominas() && permiso == 'reportes.mexico')
-        || (esSupervisor() && permiso in ['reportes.recorridos', 'reportes.incidencias'])
-        || (esGuardia() && (
-          permiso in ['operacion.recorridos', 'operacion.incidencias']
-          || (perfilActual().keys().hasAny(['modulosPermitidos']) && perfilActual().modulosPermitidos is list
-            && perfilActual().modulosPermitidos.hasAny(['asistencia'])
-            && permiso == 'operacion.asistencia')
-        ))
-        || (esAsistencia() && permiso == 'operacion.asistencia');
-    }
-
-    function permisoPermitidoRol(permiso) {
-      return esAdministrador()
-        || (permisosFlexiblesActivos() && permisoCatalogo(permiso)
-          && (permiso != 'expedientes.capturar_ine' || esRH())
-          && (permiso != 'expedientes.consultar_ine' || perfilActual().rol == 'tesoreria'))
-        || (esRH() && permiso in [
-          'configuracion.personal', 'reportes.eventuales', 'reportes.practicantes', 'reportes.mexico'
-        ])
-        || (esNominas() && permiso == 'reportes.mexico')
-        || (esSupervisor() && permiso in ['reportes.recorridos', 'reportes.incidencias'])
-        || (esGuardia() && permiso in ['operacion.recorridos', 'operacion.incidencias', 'operacion.asistencia'])
-        || (esAsistencia() && permiso == 'operacion.asistencia');
-    }
-
-    function tienePermisoSistema(permiso) {
-      return usuarioActivo()
-        && (
-          esAdministrador()
-          || (tienePermisosPersonalizados() && permisoPermitidoRol(permiso) && perfilActual().permisosSistema.hasAny([permiso]))
-          || (!tienePermisosPersonalizados() && permisoBaseRol(permiso))
-        );
-    }
-
-    function puedeLeerFotoAsistencia(propiedadId) {
-      return puedeVerPropiedad(propiedadId)
-        && (
-          esAdministrador()
-          || tienePermisoSistema('reportes.eventuales')
-          || tienePermisoSistema('reportes.practicantes')
-          || tienePermisoSistema('reportes.mexico')
-        );
-    }
-
-    function propiedadesCuenta() {
-      return perfilActual().keys().hasAny(['propiedadesPermitidas'])
-        && perfilActual().propiedadesPermitidas is list
-        && perfilActual().propiedadesPermitidas.size() > 0
-        ? perfilActual().propiedadesPermitidas
-        : ((!permisosFlexiblesActivos() && esSupervisor()
-            && perfilActual().keys().hasAny(['propiedadesAsignadas'])
-            && perfilActual().propiedadesAsignadas is list
-            && perfilActual().propiedadesAsignadas.size() > 0)
-          ? perfilActual().propiedadesAsignadas
-          : (perfilActual().keys().hasAny(['propiedadId']) && perfilActual().propiedadId is string
-              ? ((!permisosFlexiblesActivos() && esSupervisor() && perfilActual().propiedadId == 'todas')
-                ? ['*'] : (perfilActual().propiedadId == 'todas' ? [] : [perfilActual().propiedadId])) : []));
-    }
-
-    function accesoGlobalPropiedades() {
-      return esAdministrador() || (!esAsistencia() && propiedadesCuenta().hasAny(['*']));
-    }
-
-    function puedeVerPropiedad(propiedadId) {
-      return esAdministrador() || (esAsistencia()
-        ? propiedadesCuenta().size() == 1 && propiedadesCuenta().hasAny([propiedadId])
-        : accesoGlobalPropiedades() || propiedadesCuenta().hasAny([propiedadId]));
-    }
-
     function esImagenValida3MB() {
       return request.resource.size < 3 * 1024 * 1024
         && request.resource.contentType.matches('image/.*');
     }
 
+    // Una lectura del perfil para fotos, miniaturas y firmas de seguridad.
+    function perfilFlexibleCaptura(perfil, permisos) {
+      return permisos is list
+        && perfil.get('permisosFlexibles', false) == true
+        && perfil.rol in ['supervisor', 'solicitante', 'rh', 'nominas', 'guardia',
+          'asistencia', 'validador_pagos', 'tesoreria'];
+    }
+
+    function permisoArchivoCaptura(perfil, permiso, rolBase) {
+      let permisos = perfil.get('permisosSistema', null);
+      return permisos is list
+        ? permiso in permisos && (perfil.rol == rolBase || perfilFlexibleCaptura(perfil, permisos))
+        : perfil.rol == rolBase;
+    }
+
+    function propiedadesCaptura(perfil) {
+      let permitidas = perfil.get('propiedadesPermitidas', []);
+      let asignadas = perfil.get('propiedadesAsignadas', []);
+      let principal = perfil.get('propiedadId', null);
+      let supervisor = perfil.rol == 'supervisor'
+        && !perfilFlexibleCaptura(perfil, perfil.get('permisosSistema', null));
+      return permitidas is list && permitidas.size() > 0
+        ? permitidas
+        : (supervisor && asignadas is list && asignadas.size() > 0
+          ? asignadas
+          : (principal is string
+            ? (principal == 'todas' ? (supervisor ? ['*'] : []) : [principal])
+            : []));
+    }
+
+    function propiedadArchivoPermitida(perfil, propiedadId) {
+      let propiedades = propiedadesCaptura(perfil);
+      return (perfil.rol != 'asistencia' && '*' in propiedades)
+        || (propiedadId in propiedades && (perfil.rol != 'asistencia' || propiedades.size() == 1));
+    }
+
+    function puedeLeerArchivoCaptura(perfil, propiedadId, guardiaId, permisoOperacion, permisoReporte) {
+      return perfil.activo == true
+        && (perfil.rol == 'administrador'
+          || (request.auth.uid == guardiaId && permisoArchivoCaptura(perfil, permisoOperacion, 'guardia'))
+          || (permisoArchivoCaptura(perfil, permisoReporte, 'supervisor')
+            && propiedadArchivoPermitida(perfil, propiedadId)));
+    }
+
+    function puedeGuardarArchivoCaptura(perfil, propiedadId, guardiaId, permiso) {
+      return perfil.activo == true
+        && request.auth.uid == guardiaId
+        && permisoArchivoCaptura(perfil, permiso, 'guardia')
+        && (!perfilFlexibleCaptura(perfil, perfil.get('permisosSistema', null))
+          || propiedadArchivoPermitida(perfil, propiedadId));
+    }
+
     match /expedientes-identificacion/{archivo=**} { allow read, write: if false; }
 
     match /evidencias/{propiedadId}/{guardiaId}/{ejecucionId}/{archivoId} {
-      allow get: if request.auth != null
-        && request.auth.uid == guardiaId
-        && perfilActual().activo == true
-        && perfilActual().rol == 'guardia'
-        && perfilActual().get('permisosSistema', ['operacion.recorridos'])
-             .hasAny(['operacion.recorridos']);
+      allow read: if estaAutenticado()
+        && puedeLeerArchivoCaptura(perfilActual(), propiedadId, guardiaId, 'operacion.recorridos', 'reportes.recorridos');
 
-      allow read: if usuarioActivo()
-        && (
-          esAdministrador()
-          || (tienePermisoSistema('reportes.recorridos') && puedeVerPropiedad(propiedadId))
-          || (request.auth.uid == guardiaId && tienePermisoSistema('operacion.recorridos'))
-        );
-
-      allow create, update: if operadorSeguridad()
-        && tienePermisoSistema('operacion.recorridos')
-        && request.auth.uid == guardiaId
-        && (!permisosFlexiblesActivos() || puedeVerPropiedad(propiedadId))
+      allow create, update: if estaAutenticado()
+        && puedeGuardarArchivoCaptura(perfilActual(), propiedadId, guardiaId, 'operacion.recorridos')
         && esImagenValida3MB();
 
       allow delete: if false;
     }
 
     match /incidencias/{propiedadId}/{guardiaId}/{incidenciaId}/{archivo=**} {
-      allow read: if usuarioActivo()
-        && (
-          esAdministrador()
-          || (tienePermisoSistema('reportes.incidencias') && puedeVerPropiedad(propiedadId))
-          || (request.auth.uid == guardiaId && tienePermisoSistema('operacion.incidencias'))
-        );
+      allow read: if estaAutenticado()
+        && puedeLeerArchivoCaptura(perfilActual(), propiedadId, guardiaId, 'operacion.incidencias', 'reportes.incidencias');
 
-      allow write: if operadorSeguridad()
-        && tienePermisoSistema('operacion.incidencias')
-        && request.auth.uid == guardiaId
-        && (!permisosFlexiblesActivos() || puedeVerPropiedad(propiedadId))
+      allow create, update: if estaAutenticado()
+        && puedeGuardarArchivoCaptura(perfilActual(), propiedadId, guardiaId, 'operacion.incidencias')
         && request.resource.size < 10 * 1024 * 1024
         && request.resource.contentType.matches('image/.*');
+
+      allow delete: if false;
     }
 
-   match /asistencia/{propiedadId}/{empleadoId}/{operadorId}/{archivoId} {
-  allow read: if usuarioActivo()
-    && puedeLeerFotoAsistencia(propiedadId);
+    function puedeLeerFotoAsistencia(perfil, propiedadId) {
+      let permisos = perfil.get('permisosSistema', null);
+      return perfil.activo == true
+        && (perfil.rol == 'administrador'
+          || (propiedadArchivoPermitida(perfil, propiedadId)
+            && (permisos is list
+              ? ((perfil.rol == 'rh' || perfilFlexibleCaptura(perfil, permisos))
+                  && permisos.hasAny(['reportes.eventuales', 'reportes.practicantes', 'reportes.mexico']))
+                || (perfil.rol == 'nominas' && 'reportes.mexico' in permisos)
+              : perfil.rol in ['rh', 'nominas'])));
+    }
 
-  allow create: if usuarioActivo()
-    && (
-      ((esGuardia() || esAsistencia() || permisosFlexiblesActivos()) && tienePermisoSistema('operacion.asistencia'))
-    )
-    && request.auth.uid == operadorId
-    && puedeVerPropiedad(propiedadId)
-    && request.resource.size < 2 * 1024 * 1024
-    && request.resource.contentType == 'image/jpeg';
+    function puedeGuardarFotoAsistencia(perfil, propiedadId, operadorId) {
+      let permisos = perfil.get('permisosSistema', null);
+      let modulos = perfil.get('modulosPermitidos', []);
+      return perfil.activo == true
+        && request.auth.uid == operadorId
+        && (permisos is list
+          ? ('operacion.asistencia' in permisos
+            && (perfil.rol in ['guardia', 'asistencia'] || perfilFlexibleCaptura(perfil, permisos)))
+          : (perfil.rol == 'asistencia'
+            || (perfil.rol == 'guardia' && modulos is list && 'asistencia' in modulos)))
+        && propiedadArchivoPermitida(perfil, propiedadId);
+    }
 
-  allow update, delete: if false;
-}
+    match /asistencia/{propiedadId}/{empleadoId}/{operadorId}/{archivoId} {
+      allow read: if estaAutenticado()
+        && puedeLeerFotoAsistencia(perfilActual(), propiedadId);
+
+      allow create: if estaAutenticado()
+        && puedeGuardarFotoAsistencia(perfilActual(), propiedadId, operadorId)
+        && request.resource.size < 2 * 1024 * 1024
+        && request.resource.contentType == 'image/jpeg';
+
+      allow update, delete: if false;
+    }
   }
 }
