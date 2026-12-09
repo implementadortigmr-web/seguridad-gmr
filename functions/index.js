@@ -1,6 +1,6 @@
 import { prepararFilas } from './eventualesNomina.js';
 import { rangoPagoSemanal, construirCorteSemanal } from './pagosSemanales.js';
-import { tiempoMs, fechaHoraEnZona, fechaHoraLocalAMs, intervaloPlaneado, seTraslapan, candidatosDeEntrada, tarifaPlanificada, MAX_RESPALDO_BYTES } from './operacionEventuales.js';
+import { admiteAnularJornadaDePrueba, tiempoMs, fechaHoraEnZona, fechaHoraLocalAMs, intervaloPlaneado, seTraslapan, candidatosDeEntrada, tarifaPlanificada, MAX_RESPALDO_BYTES } from './operacionEventuales.js';
 import { initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, Timestamp } from 'firebase-admin/firestore';
@@ -3917,6 +3917,89 @@ export const asistenciaLimitesRevision = endpoint(async req => {
   const limites=await limitesAsistencia();
   return {limiteHoras:limites.eventual};
 });
+export const asistenciaAnularJornadaPrueba = endpoint(async (req) => {
+  const { jornadaId, empleadoId, versionEsperada } = req.data || {};
+  if (![jornadaId, empleadoId].every(idValido) || !Number.isFinite(versionEsperada) || versionEsperada < 0) {
+    fail('invalid-argument', 'Selecciona una jornada de prueba desde el reporte semanal.');
+  }
+  const datos = datosSemanaPago(req.data);
+  const jornadaRef = db.doc(`asistenciaJornadas/${jornadaId}`);
+  const auditoriaRef = db.doc(`asistenciaAuditoria/anulacion_${jornadaId}`);
+  const estadoRef = db.doc(`asistenciaEstado/${empleadoId}`);
+
+  return db.runTransaction(async (tx) => {
+    const actor = await perfil(req.auth.uid, (ref) => tx.get(ref));
+    if (actor.rol !== 'administrador' || !puedeVerPropiedad(actor, datos.propiedadId)) {
+      fail('permission-denied', 'Esta acción requiere Administrador.');
+    }
+    const [jornadaSnap, auditoriaSnap] = await Promise.all([tx.get(jornadaRef), tx.get(auditoriaRef)]);
+    const auditoria = auditoriaSnap.data();
+    if (!jornadaSnap.exists) {
+      if (auditoria?.accion === 'anulacion_jornada_prueba' && auditoria.empleadoId === empleadoId
+        && auditoria.propiedadId === datos.propiedadId && auditoria.semana === datos.semana) {
+        return { ok: true, repetida: true };
+      }
+      fail('not-found', 'La jornada ya no está disponible. Actualiza el reporte.');
+    }
+
+    const jornada = jornadaSnap.data();
+    if (jornada.empleadoId !== empleadoId || jornada.propiedadId !== datos.propiedadId
+      || !datos.rango.dias.includes(jornada.fechaJornada)) {
+      fail('failed-precondition', 'La jornada no coincide con el eventual, la propiedad o la semana elegida.');
+    }
+    if ((tiempoMs(jornada.actualizadoEn) || 0) !== versionEsperada) {
+      fail('aborted', 'La jornada cambió. Actualiza el reporte y revisa el registro.');
+    }
+    if (auditoriaSnap.exists || !admiteAnularJornadaDePrueba(jornada)) {
+      fail('failed-precondition', 'La anulación de prueba aplica a jornadas abiertas o pendientes, sin salida ni pago.');
+    }
+
+    const programaRef = idValido(jornada.programacionId) ? db.doc(`programacionPersonal/${jornada.programacionId}`) : null;
+    const [estadoSnap, corteSnap, movimientos, reemplazos, programaSnap] = await Promise.all([
+      tx.get(estadoRef),
+      tx.get(datos.ref),
+      tx.get(db.collection('asistenciaMovimientos').where('jornadaId', '==', jornadaId).limit(2)),
+      tx.get(db.collection('programacionPersonal').where('reemplazoJornadaId', '==', jornadaId).limit(1)),
+      programaRef ? tx.get(programaRef) : null,
+    ]);
+    const estado = estadoSnap.data();
+    if (estado?.ultimaJornadaCerradaId === jornadaId || movimientos.size > 1
+      || movimientos.docs.some((movimiento) => movimiento.data()?.tipo !== 'entrada')) {
+      fail('failed-precondition', 'La jornada tiene un cierre o movimientos posteriores a la entrada. Revisa su historial.');
+    }
+    if (!reemplazos.empty) {
+      fail('failed-precondition', 'La jornada está vinculada como reemplazo. Quita el reemplazo desde Planeación primero.');
+    }
+
+    const corte = corteSnap.data();
+    if (['pendiente', 'autorizada'].includes(corte?.estado) || corte?.entregaIniciada === true) {
+      const versionSnap = await tx.get(versionPagoRef(datos, corte.revision));
+      const personas = versionSnap.data()?.corte?.personas;
+      if (!Array.isArray(personas) || personas.some((persona) => persona.jornadas?.some((registro) => registro.id === jornadaId))) {
+        fail('failed-precondition', 'El registro puede formar parte de un corte enviado o autorizado. Revisa el corte antes de retirar la jornada.');
+      }
+    }
+
+    const programa = programaSnap?.data();
+    const liberarPrograma = programa?.jornadaId === jornadaId;
+    if (liberarPrograma && (programa.empleadoId !== empleadoId || programa.propiedadId !== datos.propiedadId)) {
+      fail('failed-precondition', 'La jornada tiene una asignación incompatible. Revisa Planeación.');
+    }
+
+    const now = Timestamp.now();
+    tx.create(auditoriaRef, {
+      accion: 'anulacion_jornada_prueba', jornadaId, empleadoId, propiedadId: datos.propiedadId, semana: datos.semana,
+      motivo: 'Registro de prueba', anterior: jornada, nuevo: null, por: actor.id, porNombre: actor.nombre || '', creadaEn: now,
+      programacionAnterior: liberarPrograma ? { id: programaRef.id, vinculadaEn: programa.vinculadaEn || null } : null,
+    });
+    // The original entry movement retains its request ID for retries from the APK.
+    tx.delete(jornadaRef);
+    if (estado?.jornadaAbiertaId === jornadaId) tx.update(estadoRef, { jornadaAbiertaId: null, actualizadoEn: now });
+    if (liberarPrograma) tx.update(programaRef, { jornadaId: null, vinculadaEn: null });
+    return { ok: true, repetida: false };
+  });
+});
+
 export const asistenciaGuardarJornadaConRespaldo = endpoint(async req => {
   const actor=await administradorORHResolverEventuales(req.auth.uid);
   const {solicitudId,jornadaId='',empleadoId,propiedadId,entradaLocal,salidaLocal='',puestoId,motivo='',respaldoId,accion='corregir',versionEsperada=0,confirmarExcepcion=false}=req.data || {};

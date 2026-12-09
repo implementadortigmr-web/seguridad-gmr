@@ -1,6 +1,6 @@
 import { dibujarRecibosEventuales } from '../../../services/pdfRecibosEventuales';
 import RevisionJornadaModal from './RevisionJornadaModal';
-import { fechaSalidaTexto, revisionJornada } from '../../../../shared/operacionEventuales';
+import { admiteAnularJornadaDePrueba, fechaSalidaTexto, revisionJornada, tiempoMs } from '../../../../shared/operacionEventuales';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { FILTROS_RESUMEN_INICIALES, FILTROS_DETALLE_INICIALES, TAMANOS_PAGINA_EVENTUALES, opcionesPuestosEventuales, filtrarResumenEventuales, filtrarDetalleEventuales, paginarEventuales } from '../../../modules/asistencia/utils/filtrosEventuales';
 import './eventualesPagosFiltros.css';
@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import DataLoadingState from '../../../components/DataLoadingState';
 import { useAuth } from '../../../context/AuthContext';
+import { useFeedback } from '../../../context/FeedbackContext';
 import {
   exportarTodasJornadas,
   listarPersonal,
@@ -373,6 +374,7 @@ function FiltroPuesto({ value, onChange, opciones }) {
 
 export default function ReporteSemanalEventuales({ propiedad }) {
   const { profile } = useAuth();
+  const feedback = useFeedback();
   const [weekValue, setWeekValue] = useState(() => semanaISOActual());
   const [rows, setRows] = useState([]);
   const [people, setPeople] = useState([]);
@@ -382,6 +384,7 @@ export default function ReporteSemanalEventuales({ propiedad }) {
   const [control, setControl] = useState({ solicitado: '', pagado: '', comentarios: '' });
   const [refreshKey, setRefreshKey] = useState(0);
   const [editor,setEditor]=useState(null);
+  const [anulandoId, setAnulandoId] = useState('');
   const [filtrosResumen, setFiltrosResumen] = useState({ ...FILTROS_RESUMEN_INICIALES });
   const [filtrosDetalle, setFiltrosDetalle] = useState({ ...FILTROS_DETALLE_INICIALES });
   const [paginaResumen, setPaginaResumen] = useState(1);
@@ -391,7 +394,8 @@ export default function ReporteSemanalEventuales({ propiedad }) {
   const detalleRef = useRef(null);
   const [limiteHoras,setLimiteHoras]=useState(16);
 
-  const puedeResolverTurnos = profile?.rol === 'administrador'
+  const puedeAnularPrueba = profile?.rol === 'administrador';
+  const puedeResolverTurnos = puedeAnularPrueba
     || tienePermiso(profile, PERMISOS.RESOLVER_TURNOS_EVENTUALES);
 
   const rango = useMemo(() => rangoSemanaISO(weekValue), [weekValue]);
@@ -421,6 +425,33 @@ export default function ReporteSemanalEventuales({ propiedad }) {
     if (value === weekValue) return;
     setWeekValue(value); setControl({ solicitado: '', pagado: '', comentarios: '' });
     limpiarResumen(); limpiarDetalle();
+  }
+
+  async function anularJornadaPrueba(jornada, nombre) {
+    if (anulandoId) return;
+    setAnulandoId(jornada.id);
+    try {
+      const confirmado = await feedback.confirm({
+        title: 'Anular jornada de prueba',
+        message: `${nombre} · ${jornada.fechaJornada}, ${horaTexto(jornada.entradaEn, jornada.zonaHoraria)} · ${propiedad.nombre}. La jornada saldrá del reporte y quedará respaldada en el historial de auditoría.`,
+        confirmText: 'Anular prueba',
+        type: 'danger',
+      });
+      if (!confirmado) return;
+      await llamarAsistencia('asistenciaAnularJornadaPrueba', {
+        jornadaId: jornada.id,
+        empleadoId: jornada.empleadoId,
+        propiedadId: propiedad.id,
+        semana: weekValue,
+        versionEsperada: tiempoMs(jornada.actualizadoEn) || 0,
+      });
+      feedback.success('Jornada de prueba archivada.');
+      setRefreshKey((anterior) => anterior + 1);
+    } catch (error) {
+      feedback.error(mensajeAsistencia(error));
+    } finally {
+      setAnulandoId('');
+    }
   }
 
 
@@ -633,9 +664,16 @@ export default function ReporteSemanalEventuales({ propiedad }) {
                         <td>{estadoRegistro(j)}</td>
                         {puedeResolverTurnos && (
                           <td>
-                            <button type="button" className="weekly-resolve-button" onClick={()=>setEditor({jornada:j})}>
-                              {revisionJornada(j).requiereRevision?'Revisar con respaldo':'Editar / historial'}
-                            </button>
+                            <div className="weekly-record-actions">
+                              <button type="button" className="weekly-resolve-button" disabled={anulandoId === j.id} onClick={()=>setEditor({jornada:j})}>
+                                {revisionJornada(j).requiereRevision?'Revisar con respaldo':'Editar / historial'}
+                              </button>
+                              {puedeAnularPrueba && j.id && admiteAnularJornadaDePrueba(j) && (
+                                <button type="button" className="weekly-resolve-button weekly-annul-button" disabled={Boolean(anulandoId)} onClick={() => anularJornadaPrueba(j, p.nombre)}>
+                                  {anulandoId === j.id ? 'Anulando…' : 'Anular prueba'}
+                                </button>
+                              )}
+                            </div>
                           </td>
                         )}
                       </tr>

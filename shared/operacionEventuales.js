@@ -43,6 +43,18 @@ export function revisionJornada(row, now = Date.now(), limite = LIMITE_REVISION_
   const requiereRevision = row?.requiereRevision === true || inconsistente || (!validada && !sinSalidaResuelta && (excedida || ['salida_pendiente','sin_salida'].includes(row?.estado)));
   return { requiereRevision, excedida, validada, sinSalidaResuelta, pagable: Boolean(cerrada && !requiereRevision), horasRegistradas: inicio !== null && fin !== null ? (fin-inicio)/3600000 : null };
 }
+export function admiteAnularJornadaDePrueba(jornada) {
+  return jornada?.tipoPersonal === 'eventual'
+    && ['abierta', 'salida_pendiente', 'sin_salida'].includes(jornada.estado)
+    && !jornada.salidaEn
+    && Number(jornada.minutos ?? 0) === 0
+    && !jornada.reabiertaEn
+    && !jornada.respaldoId
+    && jornada.resueltoAdministrativamente !== true
+    && jornada.pagado !== true
+    && jornada.nominaCerrada !== true
+    && jornada.bloqueada !== true;
+}
 export function intervaloPlaneado(item) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(item?.fecha || '')) || !/^\d{2}:\d{2}$/.test(String(item?.horaInicio || '')) || !/^\d{2}:\d{2}$/.test(String(item?.horaFin || ''))) return null;
   const inicio = Date.parse(`${item.fecha}T${item.horaInicio}:00Z`);

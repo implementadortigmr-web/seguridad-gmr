@@ -59,3 +59,13 @@
   .eventuales-pagecontrols { width: 100%; justify-content: flex-start; }
   .eventuales-detail-actions button { width: 100%; justify-content: center; }
 }
+.weekly-record-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.weekly-record-actions .weekly-annul-button {
+  color: var(--red);
+  border-color: #efcdcd;
+}
